@@ -1,0 +1,19 @@
+node_modules
+npm-debug.log
+.env
+.env.*
+
+# Ignore all uploaded bill images - they are mounted via volume at runtime
+data/
+
+# Git & IDE
+.git
+.gitignore
+.DS_Store
+
+# Docker files (no need to copy into image)
+Dockerfile
+docker-compose.yml
+nginx.conf
+*.md
+README.md
