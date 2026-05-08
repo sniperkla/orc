@@ -75,17 +75,19 @@ function createBot(botConfig) {
         const dateMatch = ocrResult.match(/Date:\s*([\d/:-]+\s*[\d:]*)/i);
         const shopMatch = ocrResult.match(/Shop:\s*(.*)/i);
         const itemsMatch = ocrResult.match(/Items:\s*(.*)/i);
+        const tagMatch = ocrResult.match(/Tag:\s*(.*)/i);
 
         const price = priceMatch ? parseFloat(priceMatch[1].replace(/,/g, '')) : 0;
         const date = dateMatch ? parseCustomDate(dateMatch[1]) : new Date();
         const shopName = shopMatch ? shopMatch[1].trim() : 'Unknown';
         const items = itemsMatch ? itemsMatch[1].trim() : 'N/A';
+        const tag = tagMatch ? tagMatch[1].trim().toUpperCase() : 'OTHER';
 
         const publicUrl = cloudinaryUrl || `http://upload.eaqdragon.com:82/images/${name}/${fileName}`;
         await new Bill({ 
             _id: billId, botName: name, imagePath: localPath, fileName, 
             totalPrice: price, timestamp: date, confirmed: true, imageUrl: publicUrl, 
-            imageHash, shopName, items, ocrText: ocrResult
+            imageHash, shopName, items, tag, ocrText: ocrResult
         }).save();
 
         return { price };
@@ -144,20 +146,23 @@ function createBot(botConfig) {
             const dateMatch = ocrResult.match(/Date:\s*([\d/:-]+\s*[\d:]*)/i);
             const shopMatch = ocrResult.match(/Shop:\s*(.*)/i);
             const itemsMatch = ocrResult.match(/Items:\s*(.*)/i);
+            const tagMatch = ocrResult.match(/Tag:\s*(.*)/i);
 
             const price = priceMatch ? parseFloat(priceMatch[1].replace(/,/g, '')) : null;
             const date = dateMatch ? parseCustomDate(dateMatch[1]) : null;
             const shopName = shopMatch ? shopMatch[1].trim() : 'Unknown';
             const items = itemsMatch ? itemsMatch[1].trim() : 'N/A';
+            const tag = tagMatch ? tagMatch[1].trim().toUpperCase() : 'OTHER';
 
             userStates[chatId] = { 
                 _id: billId, botName: name, fileName, price, date, 
-                shopName, items, ocrText: ocrResult,
+                shopName, items, tag, ocrText: ocrResult,
                 cloudinaryUrl, stage: 'confirm_price', imageHash 
             };
 
             if (price) {
-                await ctx.reply(`🏢 ร้าน: ${shopName}\n🛒 รายการ: ${items}\n💰 ยอดเงิน: ${price.toLocaleString()} บาท\nถูกต้องหรือไม่?`, 
+                const tagDisplay = tag !== 'OTHER' ? `🏷️ ประเภท: ${tag}\n` : '';
+                await ctx.reply(`${tagDisplay}🏢 ร้าน: ${shopName}\n🛒 รายการ: ${items}\n💰 ยอดเงิน: ${price.toLocaleString()} บาท\nถูกต้องหรือไม่?`, 
                     Markup.keyboard([['✅ ใช่', '❌ ไม่ใช่'], ['🗑️ ยกเลิก']]).oneTime().resize());
             } else {
                 await ctx.reply('💰 ไม่พบยอดเงิน กรุณากรอกยอดเงิน:', Markup.keyboard([['🗑️ ยกเลิก']]).resize());
@@ -252,6 +257,7 @@ function createBot(botConfig) {
         worksheet.columns = [
             { header: 'วันที่ (ในบิล)', key: 'date', width: 20 },
             { header: 'วันที่บันทึก', key: 'created', width: 20 },
+            { header: 'หมวดหมู่/Tag', key: 'tag', width: 15 },
             { header: 'ร้านค้า', key: 'shop', width: 25 },
             { header: 'รายการ', key: 'items', width: 40 },
             { header: 'ยอดเงิน (บาท)', key: 'price', width: 15 },
@@ -260,6 +266,7 @@ function createBot(botConfig) {
         bills.forEach(b => worksheet.addRow({ 
             date: b.timestamp.toLocaleString('th-TH'), 
             created: b.createdAt ? b.createdAt.toLocaleString('th-TH') : '',
+            tag: b.tag || 'OTHER',
             shop: b.shopName || 'Unknown',
             items: b.items || 'N/A',
             price: b.totalPrice, 

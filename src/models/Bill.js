@@ -9,6 +9,7 @@ const BillSchema = new mongoose.Schema({
     imageUrl:   { type: String },                 
     shopName:   { type: String },                 
     items:      { type: String },                 
+    tag:        { type: String },                 // Bank or App tag (e.g., SCB, K-Bank)
     ocrText:    { type: String, maxlength: 2000 },
     totalPrice: { type: Number, required: true },
     confirmed:  { type: Boolean, default: false },
