@@ -5,6 +5,7 @@ const BillSchema = new mongoose.Schema({
     imagePath:  { type: String },                 // Local backup path
     imageHash:  { type: String },                 // For duplicate detection
     imageUrl:   { type: String },                 // Canonical public image location (Cloudinary or Fallback)
+    imageUrls:  [{ type: String }],               // Array of URLs for multi-page bills
     shopName:   { type: String },                 
     items:      { type: String },                 
     tag:        { type: String, uppercase: true }, // Normalized to uppercase

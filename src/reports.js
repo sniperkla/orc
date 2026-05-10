@@ -145,10 +145,15 @@ async function sendBillProofs(telegram, chatId, bills, prependPhoto = null) {
     }
 
     validBills.forEach(b => {
-        allMedia.push({
-            type: 'photo',
-            media: b.imageUrl || { source: b.imagePath },
-            caption: `💰 ${b.totalPrice.toLocaleString()} บาท | 📅 ${b.timestamp.toLocaleString('th-TH')}`
+        const urls = (b.imageUrls && b.imageUrls.length > 0) ? b.imageUrls : [b.imageUrl || { source: b.imagePath }];
+        const caption = `💰 ${b.totalPrice.toLocaleString()} บาท | 📅 ${b.timestamp.toLocaleString('th-TH')}`;
+        
+        urls.forEach((url, index) => {
+            allMedia.push({
+                type: 'photo',
+                media: url,
+                caption: index === 0 ? caption : undefined
+            });
         });
     });
 

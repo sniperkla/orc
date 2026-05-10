@@ -219,7 +219,7 @@ function shouldRunSampleTagResolver(sampleReferences, initialPayload = null) {
  * Extracts bill information into a structured JSON format using specialized 
  * rules for handwritten and slip-type documents.
  */
-async function extractBillInfo(buffer, userCaption = '') {
+async function extractBillInfo(bufferOrBuffers, userCaption = '') {
     if (!config.openRouterApiKey) return null;
 
     const knownTags = await getKnownTags();
@@ -227,22 +227,24 @@ async function extractBillInfo(buffer, userCaption = '') {
     const tagHint = knownTags.length > 0 ? `Known Categories/Layouts: ${knownTags.join(', ')}.` : "";
 
     try {
-        const base64Image = buffer.toString('base64');
+        const buffers = Array.isArray(bufferOrBuffers) ? bufferOrBuffers : [bufferOrBuffers];
         const url = 'https://openrouter.ai/api/v1/chat/completions';
         
         const systemPrompt = `Extract receipt data→JSON. Tags: ${tagHint || 'none'}.
-Rules: Read Thai handwritten/printed bills/slips. Not a receipt→is_receipt_like=false.
+Rules: Read Thai handwritten/printed bills, slips, quotations, and invoices. Not a financial document→is_receipt_like=false.
 Date: Return Gregorian AD in DD/MM/YYYY HH:mm. BE year(e.g.2568)→subtract 543. 2-digit year: Thai "69"→2569→2026. Output used directly, no post-processing.
 Uncertain date/price→needs_review=true + uncertain_fields.
 Tags: Use exact Known Tag if match. Prefer Thai names. No known fit→suggest Thai category.
-{"shop":"str","items":"str","tag":"str","price":num,"date":"DD/MM/YYYY HH:mm","raw_date_text":"str","calendar_type":"AD|BE|TWO_DIGIT_AD|TWO_DIGIT_BE|unknown","confidence_score":num,"is_receipt_like":bool,"rejection_reason":"str","needs_review":bool,"uncertain_fields":["date","calendar_year","price"],"confirmation_message":"str","bill_type":"handwritten_bill|printed_bill|payment_slip|other","reasoning":"short str","suggestions":{}}`;
+PRICE RULES (critical): Use the PRINTED total line ("Total", "Grand Total", "รวมทั้งสิ้น", "ยอดรวม"). NEVER sum individual line items yourself. For multi-page docs, the final total may appear ONLY on the last page — use that value. Ignore subtotals or per-page partial sums.
+{"shop":"str","items":"str","tag":"str","price":num,"date":"DD/MM/YYYY HH:mm","raw_date_text":"str","calendar_type":"AD|BE|TWO_DIGIT_AD|TWO_DIGIT_BE|unknown","confidence_score":num,"is_receipt_like":bool,"rejection_reason":"str","needs_review":bool,"uncertain_fields":["date","calendar_year","price"],"confirmation_message":"str","bill_type":"handwritten_bill|printed_bill|payment_slip|quotation|invoice|other","reasoning":"short str","suggestions":{}}`;
 
-        const userContent = [
-            { 
-                type: 'text', 
-                text: 'Analyze this receipt and return the JSON.'
-            }
-        ];
+        const userContent = [];
+        
+        if (buffers.length > 1) {
+            userContent.push({ type: 'text', text: `Analyze this multi-page financial document (${buffers.length} consecutive pages). Return a SINGLE JSON object. The FINAL total amount is printed on the LAST page as "Total" or "Grand Total" — use that number for "price". Do NOT sum individual line items yourself.` });
+        } else {
+            userContent.push({ type: 'text', text: 'Analyze this receipt and return the JSON.' });
+        }
 
         if (userCaption) {
             userContent.push({
@@ -251,16 +253,13 @@ Tags: Use exact Known Tag if match. Prefer Thai names. No known fit→suggest Th
             });
         }
 
-        userContent.push(
-            {
-                type: 'text',
-                text: 'Receipt image:'
-            },
-            {
+        for (const buffer of buffers) {
+            const base64Image = buffer.toString('base64');
+            userContent.push({
                 type: 'image_url',
                 image_url: { url: `data:image/jpeg;base64,${base64Image}` },
-            }
-        );
+            });
+        }
 
         const payload = {
             model: config.ocrModel,
@@ -302,4 +301,77 @@ Tags: Use exact Known Tag if match. Prefer Thai names. No known fit→suggest Th
     }
 }
 
-module.exports = { extractBillInfo };
+/**
+ * Classifies if a group of images is a single long receipt or multiple separate receipts.
+ */
+async function classifyMediaGroup(buffers) {
+    if (!config.openRouterApiKey || buffers.length < 2) return { groups: buffers.map((_, i) => [i]) };
+
+    try {
+        const url = 'https://openrouter.ai/api/v1/chat/completions';
+        
+        const systemPrompt = `You are a document page classifier. Analyze these images and determine which belong to the SAME document (multi-page) vs which are SEPARATE standalone documents.
+
+THE ONLY RULE THAT MATTERS — "Is this page complete?":
+- A page is COMPLETE if it has a clear final total line at the bottom (e.g. "Total", "Grand Total", "รวมทั้งสิ้น", "ยอดรวม", "เงินสด", "รวมเงิน")
+- A COMPLETE page = its own separate document
+- An INCOMPLETE page (no total at the bottom, content continues) = must be grouped with the next page
+
+GROUPING LOGIC:
+- Group consecutive pages together when the first page(s) have NO final total line and the table/content continues on the next page
+- This applies to ALL document types: Makro receipts, quotations, invoices, etc.
+- EXCEPTION: Bank transfer slips / PromptPay confirmations (SCB, KBank, etc.) are ALWAYS single documents, even without a traditional "Total" line
+
+The images are zero-indexed (0, 1, 2, ...).
+Return JSON: {"groups": [[...], [...]], "reasoning": "..."}
+
+Examples:
+- 2 separate SCB slips: {"groups": [[0], [1]], "reasoning": "Each is a complete standalone bank transfer confirmation"}
+- Makro receipt page 1 (item list, no total) + page 2 (total at bottom): {"groups": [[0, 1]], "reasoning": "Page 1 has no total line; item list continues on page 2 which has the final total"}
+- Makro p1 + Makro p2 + SCB slip: {"groups": [[0, 1], [2]], "reasoning": "Makro pages continue (no total on p1); SCB slip is standalone"}
+- 2 complete Makro receipts (each has total): {"groups": [[0], [1]], "reasoning": "Both receipts are individually complete with their own total lines"}`;
+
+        const userContent = [{ type: 'text', text: 'Images:' }];
+        
+        for (let i = 0; i < buffers.length; i++) {
+            const base64Image = buffers[i].toString('base64');
+            userContent.push({
+                type: 'text',
+                text: `Image index ${i}:`
+            });
+            userContent.push({
+                type: 'image_url',
+                image_url: { url: `data:image/jpeg;base64,${base64Image}` },
+            });
+        }
+
+        const payload = {
+            model: config.ocrModel,
+            messages: [
+                { role: 'system', content: systemPrompt },
+                { role: 'user', content: userContent }
+            ],
+            response_format: { type: "json_object" }
+        };
+
+        const response = await axios.post(url, payload, {
+            timeout: OCR_TIMEOUT_MS,
+            headers: { 
+                'Authorization': `Bearer ${config.openRouterApiKey}`,
+                'Content-Type': 'application/json'
+            }
+        });
+
+        const rawContent = response.data.choices[0].message.content;
+        const parsed = JSON.parse(rawContent.replace(/```json/g, '').replace(/```/g, '').trim());
+        if (!parsed.groups || !Array.isArray(parsed.groups)) {
+            return { groups: buffers.map((_, i) => [i]) };
+        }
+        return parsed;
+    } catch (error) {
+        logger.error('[OCR] Classification Error: %s', error.message);
+        return { groups: buffers.map((_, i) => [i]) };
+    }
+}
+
+module.exports = { extractBillInfo, classifyMediaGroup };

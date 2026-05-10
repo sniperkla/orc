@@ -6,7 +6,7 @@ const Bill = require('./models/Bill');
 const { getKnownTags } = require('./utils/tag-cache');
 
 const AI_TIMEOUT_MS = 10000;
-const BILL_HISTORY_START = '2024-01-01';
+const BILL_HISTORY_START = '2000-01-01';
 const SUMMARY_KEYWORDS = ['ยอด', 'สรุป'];
 const BILL_KEYWORDS = ['บิล', 'รายการ'];
 const QUERY_VERBS = ['ขอ', 'ดู', 'แสดง', 'ค้นหา'];

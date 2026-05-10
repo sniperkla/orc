@@ -580,7 +580,7 @@ function createBot(botConfig) {
 
     bot.start(async (ctx) => {
         const chatId = ctx.chat.id;
-        await Subscriber.findOneAndUpdate({ chatId }, { botName: name, active: true }, { upsert: true });
+        await Subscriber.findOneAndUpdate({ chatId, botName: name }, { active: true }, { upsert: true });
         ctx.reply(`ยินดีต้อนรับสู่ระบบจัดการบิล ${name}! 📊`, mainMenu);
     });
 

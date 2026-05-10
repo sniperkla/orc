@@ -27,31 +27,35 @@ function initScheduler(activeBots) {
                         continue;
                     }
 
-                    // Calculate report for "today"
-                    const report = await getReport(sub.botName, 'today');
+                    // Calculate report for "today" using createdAt (records SAVED today)
+                    const report = await getReport(sub.botName, 'today', null, null, 'createdAt');
                     
                     if (report.count > 0) {
-                        const message = `<b>📢 สรุปยอดอัตโนมัติประจำวัน (${sub.botName})</b>\n` +
+                        const breakdown = await getCategoryBreakdown(sub.botName, report.startDate, report.endDate, 'createdAt');
+                        const bills = await Bill.find({ 
+                            botName: sub.botName, 
+                            confirmed: true, 
+                            createdAt: { $gte: report.startDate, $lte: report.endDate } 
+                        }).sort({ createdAt: -1 });
+
+                        const { generateFinancialInsights } = require('./ai');
+                        const aiMessage = await generateFinancialInsights(`สรุปยอดที่ถูกบันทึกในวันนี้ของบอท ${sub.botName}`, bills, breakdown, report.count, report.total);
+
+                        const message = `<b>📢 สรุปยอดบิลที่บันทึกวันนี้ (${sub.botName})</b>\n` +
                                       `<code>————————————————————————</code>\n` +
                                       `💰 <b>รวมวันนี้:</b> <code>${report.total.toLocaleString()}</code> บาท\n` +
                                       `📄 <b>จำนวน:</b> <code>${report.count}</code> รายการ\n` +
-                                      `<code>————————————————————————</code>`;
+                                      `<code>————————————————————————</code>\n\n` +
+                                      `🤖 <b>AI สรุปให้:</b>\n${aiMessage || 'ไม่สามารถสร้างบทสรุป AI ได้ในขณะนี้'}`;
                         
                         await bot.telegram.sendMessage(sub.chatId, message, { parse_mode: 'HTML' });
                         
                         // Send Visual Chart
-                        const breakdown = await getCategoryBreakdown(sub.botName, report.startDate, report.endDate);
-                        const chartUrl = generateSpendChartUrl(breakdown, `Today's Spending (${sub.botName})`);
+                        const chartUrl = generateSpendChartUrl(breakdown, `Today's Saved Bills (${sub.botName})`);
                         if (chartUrl) await bot.telegram.sendPhoto(sub.chatId, chartUrl);
 
-                        // Send small sample of proofs (limit to 3 for automated reports)
-                        const bills = await Bill.find({ 
-                            botName: sub.botName, 
-                            confirmed: true, 
-                            timestamp: { $gte: report.startDate, $lte: report.endDate } 
-                        }).sort({ timestamp: -1 }).limit(3);
-                        
-                        await sendBillProofs(bot.telegram, sub.chatId, bills);
+                        // Send small sample of proofs (limit to 3 for automated reports to avoid spamming)
+                        await sendBillProofs(bot.telegram, sub.chatId, bills.slice(0, 3));
                         logger.info(`[Scheduler] Daily report sent to ${sub.chatId} for ${sub.botName}`);
                     }
                 } catch (subErr) {

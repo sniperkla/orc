@@ -286,86 +286,143 @@ async function handlePhoto(ctx, name, userStates, mediaGroups) {
 
             if (group.timer) clearTimeout(group.timer);
             group.timer = setTimeout(async () => {
-                tracker.startTask(); // Group processing is a separate task
+                tracker.startTask();
                 try {
                     const totalImages = group.images.length;
-                    await ctx.reply(`⚙️ กำลังประมวลผล ${totalImages} รูปภาพ...`);
                     
+                    const msg = await ctx.reply(`⚙️ AI กำลังตรวจสอบความเชื่อมโยงของรูปภาพ ${totalImages} รูป...`);
+                    
+                    // Use smaller display buffers for classification (saves tokens), full OCR buffers only for extraction
+                    const classifyBuffers = group.images.map(img => img.buffer);
+                    const classification = await ocr.classifyMediaGroup(classifyBuffers);
+                    await ctx.deleteMessage(msg.message_id).catch(() => {});
+                    
+                    let groups = [];
+                    if (classification && Array.isArray(classification.groups)) {
+                        groups = classification.groups;
+                        logger.info('[MediaGroup] AI classified %d images into %d groups: %s (reason: %s)', totalImages, groups.length, JSON.stringify(groups), classification.reasoning || '-');
+                    } else {
+                        groups = group.images.map((_, i) => [i]);
+                        logger.warn('[MediaGroup] Classification failed, treating each image as separate bill');
+                    }
+
+                    await ctx.reply(`⚙️ กำลังประมวลผลบิลจำนวน ${groups.length} รายการ (จากทั้งหมด ${totalImages} รูป)...`);
+
                     let success = 0;
                     let queue = [];
                     let rejectedCount = 0;
                     let successSummaries = [];
-                    for (const img of group.images) {
+                    const knownTags = await getKnownTags(); // fetch once, reuse for all groups
+                    const groupCaption = group.caption || '';
+
+                    // Process all groups in PARALLEL for maximum speed
+                    const groupResults = await Promise.all(groups.map(async (indices) => {
+                        if (!Array.isArray(indices) || indices.length === 0) return null;
+                        const subGroupImages = indices.map(idx => group.images[idx]).filter(Boolean);
+                        if (subGroupImages.length === 0) return null;
+
+                        const isMultiPage = subGroupImages.length > 1;
+                        const primaryImg = subGroupImages[0];
+
+                        logger.info('[MediaGroup] Processing group [%s] (%s)', indices.join(','), isMultiPage ? `multi-page: ${subGroupImages.length} pages` : 'single');
+
                         const billId = new mongoose.Types.ObjectId();
                         const fileName = `${billId}.jpg`;
-                        const localPath = await storage.saveLocally(img.buffer, name, fileName);
 
-                        const uploadPromise = storage.uploadToCloudinary(img.buffer, name, billId.toString())
-                            .then((res) => (res ? res.secure_url : null))
-                            .catch(() => null);
-                        const groupCaption = group.caption || '';
-                        const data = await ocr.extractBillInfo(img.ocrBuffer || img.buffer, groupCaption);
-                        if (data) {
-                            const date = parseDate(data.date);
-                            const rejection = shouldRejectNonReceipt(data, date);
-                            if (rejection.reject) {
-                                rejectedCount++;
-                                continue;
-                            }
-                            
-                            const knownTags = await getKnownTags();
-                            const categoryReview = buildCategoryReviewState(data, data.tag, knownTags);
-                            const reviewState = buildOcrReviewState(data, date);
-                            
-                            const cloudinaryUrl = await uploadPromise;
-                            const price = data.price || 0;
-                            const publicUrl = cloudinaryUrl || `http://upload.eaqdragon.com:82/images/${name}/${fileName}`;
+                        // Run OCR + file save + cloudinary uploads ALL in parallel
+                        const ocrBuffers = isMultiPage
+                            ? subGroupImages.map(img => img.ocrBuffer || img.buffer)
+                            : (primaryImg.ocrBuffer || primaryImg.buffer);
 
-                            const billState = {
-                                _id: billId, botName: name, imagePath: localPath, fileName,
-                                price, date, stage: 'confirm_data', imageUrl: publicUrl,
-                                shopName: data.shop, items: data.items, tag: data.tag,
-                                ocrRawDateText: data.date, imageHash: img.imageHash,
-                                cloudinaryUrl, ocrText: JSON.stringify(data)
-                            };
+                        const [data, localPath, cloudinaryUrls] = await Promise.all([
+                            ocr.extractBillInfo(ocrBuffers, groupCaption),
+                            storage.saveLocally(primaryImg.buffer, name, fileName),
+                            Promise.all(subGroupImages.map((img, index) => {
+                                const subId = index === 0 ? billId.toString() : `${billId}_${index}`;
+                                return storage.uploadToCloudinary(img.buffer, name, subId)
+                                    .then((res) => (res ? res.secure_url : null))
+                                    .catch(() => null);
+                            }))
+                        ]);
 
-                            if (categoryReview.needsReview || reviewState.needsReview) {
-                                queue.push({ billState, categoryReview, reviewState });
-                                continue;
-                            }
-
-                            await new Bill({
-                                ...billState,
-                                totalPrice: price,
-                                timestamp: date || new Date(),
-                                confirmed: true,
-                                imageUrl: publicUrl
-                            }).save();
-                            success++;
-                            successSummaries.push(formatSavedBillMessage(billState, ''));
+                        if (!data) {
+                            logger.warn('[MediaGroup] OCR returned no data for group [%s]', indices.join(','));
+                            return { rejected: true };
                         }
+
+                        logger.info('[MediaGroup] OCR result for [%s]: shop=%s price=%s is_receipt_like=%s bill_type=%s',
+                            indices.join(','), data.shop, data.price, data.is_receipt_like, data.bill_type);
+
+                        const date = parseDate(data.date);
+                        const rejection = shouldRejectNonReceipt(data, date);
+                        if (rejection.reject) {
+                            logger.warn('[MediaGroup] Rejected group [%s]: %s', indices.join(','), rejection.reason);
+                            return { rejected: true };
+                        }
+
+                        const categoryReview = buildCategoryReviewState(data, data.tag, knownTags);
+                        const reviewState = buildOcrReviewState(data, date);
+
+                        const primaryUrl = cloudinaryUrls[0] || `http://upload.eaqdragon.com:82/images/${name}/${fileName}`;
+                        const validUrls = cloudinaryUrls.filter(url => url);
+                        if (validUrls.length === 0) validUrls.push(primaryUrl);
+
+                        const price = data.price || 0;
+                        const billState = {
+                            _id: billId, botName: name, imagePath: localPath, fileName,
+                            price, date, stage: 'confirm_data', imageUrl: primaryUrl,
+                            imageUrls: validUrls,
+                            shopName: data.shop, items: data.items, tag: data.tag,
+                            ocrRawDateText: data.date, imageHash: primaryImg.imageHash,
+                            cloudinaryUrl: cloudinaryUrls[0] || null, ocrText: JSON.stringify(data)
+                        };
+
+                        return { billState, categoryReview, reviewState, price, primaryUrl, billId, indices };
+                    }));
+
+                    // Process results sequentially (DB writes + queue order must be deterministic)
+                    for (const result of groupResults) {
+                        if (!result) continue;
+                        if (result.rejected) { rejectedCount++; continue; }
+
+                        const { billState, categoryReview, reviewState, price, primaryUrl, billId, indices } = result;
+
+                        if (categoryReview.needsReview || reviewState.needsReview) {
+                            queue.push({ billState, categoryReview, reviewState });
+                            continue;
+                        }
+
+                        await new Bill({
+                            ...billState,
+                            totalPrice: price,
+                            timestamp: billState.date || new Date(),
+                            confirmed: true,
+                            imageUrl: primaryUrl
+                        }).save();
+                        logger.info('[MediaGroup] Saved bill %s (group [%s]) price=%s', billId, indices.join(','), price);
+                        success++;
+                        successSummaries.push(formatSavedBillMessage(billState, ''));
                     }
+
                     mediaGroups.delete(mediaGroupId);
-                    
+
                     if (success > 0) {
                         const joinedSummaries = successSummaries.join('\n-----------------\n');
-                        await ctx.reply(`✅ บันทึกสำเร็จ ${success}/${totalImages} รายการ\n-----------------\n${joinedSummaries}`);
+                        await ctx.reply(`✅ บันทึกสำเร็จ ${success} รายการ\n-----------------\n${joinedSummaries}`);
                     }
                     
                     if (queue.length > 0) {
                         await ctx.reply(`🔍 พบ ${queue.length} รายการที่ต้องการการยืนยัน... กำลังเริ่มตรวจสอบทีละรายการครับ`);
-                        // Set the album queue in state and start the first one
                         const first = queue.shift();
                         first.billState.albumQueue = queue;
                         await triggerSequentialReview(ctx, first.billState, first.categoryReview, first.reviewState, userStates);
                     }
                     
                     if (rejectedCount > 0) {
-                        await ctx.reply(`🚫 มี ${rejectedCount} รูปที่ดูไม่ใช่บิลหรือสลิป ระบบจึงไม่รับบันทึกครับ`);
+                        await ctx.reply(`🚫 มี ${rejectedCount} รายการที่ดูไม่ใช่บิลหรือสลิป ระบบจึงไม่รับบันทึกครับ`);
                     }
-                    if (rejectedCount > 0) {
-                        await ctx.reply(`🚫 มี ${rejectedCount} รูปที่ดูไม่ใช่บิลหรือสลิป ระบบจึงไม่รับบันทึกครับ`);
-                    }
+                } catch(e) {
+                    logger.error("Group processing error: %s", e.message);
                 } finally {
                     tracker.endTask();
                 }
@@ -704,7 +761,6 @@ async function triggerSequentialReview(ctx, billState, categoryReview, reviewSta
     userStates[chatId] = billState;
     await askDate(ctx, billState);
 }
-
 module.exports = {
     handlePhoto,
     handleSamplePhoto,
