@@ -1,0 +1,719 @@
+const mongoose = require('mongoose');
+const ExcelJS = require('exceljs');
+const axios = require('axios');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const { Markup } = require('telegraf');
+const storage = require('../storage');
+const config = require('../config');
+const ocr = require('../ocr');
+const logger = require('../logger');
+const Bill = require('../models/Bill');
+const { parseUserIntent } = require('../ai');
+const { getReport, sendBillProofs } = require('../reports');
+const { mainMenu, confirmKeyboard, cancelMenu } = require('./menus');
+const tracker = require('../utils/tracker');
+const { clearKnownTagsCache, getKnownTags } = require('../utils/tag-cache');
+const { applyCorrections } = require('../utils/corrections');
+const OCR_TARGET_MAX_DIMENSION = 1280;
+const DATE_INPUT_EXAMPLE = '08/05/2026 หรือ 08/05/2026 14:30';
+const GENERIC_BANK_TAGS = new Set(['SCB', 'KBANK', 'KRUNGTHAI', 'BBL', 'TTB', 'UOB']);
+
+function normalizeReviewField(fieldName) {
+    const field = String(fieldName || '').trim().toLowerCase();
+    if (['calendar_year', 'year', 'date', 'raw_date_text'].includes(field)) return 'date';
+    if (['price', 'total', 'totalprice', 'amount'].includes(field)) return 'price';
+    if (['tag', 'category'].includes(field)) return 'tag';
+    if (['shop', 'shopname', 'merchant'].includes(field)) return 'shop';
+    if (['items', 'item'].includes(field)) return 'items';
+    return field;
+}
+
+function buildOcrReviewState(data, parsedDate) {
+    const reviewableFields = new Set(['date', 'price']);
+    const uncertainFields = new Set(
+        (Array.isArray(data?.uncertain_fields) ? data.uncertain_fields : [])
+            .map(normalizeReviewField)
+            .filter((field) => field && reviewableFields.has(field))
+    );
+
+    if (data?.suggestions && typeof data.suggestions === 'object') {
+        Object.entries(data.suggestions).forEach(([fieldName, suggestions]) => {
+            if (Array.isArray(suggestions) && suggestions.length > 0) {
+                const normalizedField = normalizeReviewField(fieldName);
+                if (reviewableFields.has(normalizedField)) {
+                    uncertainFields.add(normalizedField);
+                }
+            }
+        });
+    }
+
+    if (!parsedDate) uncertainFields.add('date');
+
+    const confidence = typeof data?.confidence_score === 'number' ? data.confidence_score : null;
+    const needsReview = uncertainFields.size > 0 || (!parsedDate);
+
+    const labels = {
+        date: 'วันที่/ปี',
+        price: 'ยอดเงิน',
+        tag: 'หมวดหมู่',
+        shop: 'ชื่อร้าน',
+        items: 'รายการ'
+    };
+
+    const fieldLabels = [...uncertainFields]
+        .map((field) => labels[field] || field)
+        .filter(Boolean);
+    const lines = [];
+
+    if (needsReview) {
+        if (fieldLabels.length > 0) {
+            lines.push(`⚠️ AI ยังไม่มั่นใจเรื่อง ${fieldLabels.join(', ')}`);
+        } else {
+            lines.push('⚠️ AI ยังไม่มั่นใจบางส่วนของบิลนี้');
+        }
+    }
+
+    if (typeof data?.confirmation_message === 'string' && data.confirmation_message.trim() && needsReview) {
+        lines.push(`💬 ${data.confirmation_message.trim()}`);
+    } else if (confidence !== null && confidence < 0.72 && needsReview) {
+        lines.push(`💬 ความมั่นใจประมาณ ${Math.round(confidence * 100)}% กรุณาตรวจสอบก่อนบันทึก`);
+    }
+
+    return {
+        needsReview,
+        fields: [...uncertainFields],
+        confidence,
+        text: lines.join('\n')
+    };
+}
+
+function formatSuggestedPriceValue(price) {
+    if (typeof price !== 'number' || Number.isNaN(price)) return '';
+    return Number.isInteger(price) ? String(price) : String(price);
+}
+
+function buildPriceSuggestionKeyboard(price) {
+    const suggestedPrice = formatSuggestedPriceValue(price) || '0';
+    return Markup.keyboard([
+        [suggestedPrice, '✏️ กรอกยอดเอง'],
+        ['🗑️ ยกเลิก']
+    ]).oneTime().resize();
+}
+
+function buildDateSuggestionKeyboard(dateText) {
+    return Markup.keyboard([
+        [dateText],
+        ['✏️ กรอกวันที่เอง'],
+        ['🗑️ ยกเลิก']
+    ]).oneTime().resize();
+}
+
+function normalizeTagDisplay(tag) {
+    // Preserve Thai names as-is (trim only). Uppercase only for pure ASCII tags.
+    const trimmed = String(tag || '').trim();
+    return /^[\x00-\x7F]+$/.test(trimmed) ? trimmed.toUpperCase() : trimmed;
+}
+
+function buildCategorySuggestionKeyboard(suggestedTag, knownTags = []) {
+    const seen = new Set();
+    const normalizedTags = [suggestedTag, ...knownTags]
+        .map((tag) => normalizeTagDisplay(tag))
+        .filter((tag) => {
+            if (!tag || seen.has(tag)) return false;
+            seen.add(tag);
+            return true;
+        });
+
+    const rows = [];
+    for (let i = 0; i < Math.min(normalizedTags.length, 8); i += 2) {
+        rows.push(normalizedTags.slice(i, i + 2));
+    }
+    rows.push(['✏️ พิมพ์หมวดเอง']);
+    rows.push(['🗑️ ยกเลิก']);
+
+    return Markup.keyboard(rows).oneTime().resize();
+}
+
+function formatSavedBillMessage(state, suffix = '✅ บันทึกแล้ว') {
+    const tagText = state.tag ? normalizeTagDisplay(state.tag) : 'OTHER';
+    const shopText = state.shopName || 'ไม่ระบุ';
+    const itemsText = state.items || 'ไม่ระบุ';
+    const dateText = state.date ? state.date.toLocaleString('th-TH') : '-';
+
+    return `🏷️ ประเภท: ${tagText}\n🏢 ร้าน: ${shopText}\n🛒 รายการ: ${itemsText}\n💰 ยอดเงิน: ${Number(state.price || 0).toLocaleString()} บาท\n📅 วันที่: ${dateText}\n${suffix}`;
+}
+
+function buildCategoryReviewState(data, currentTag, knownTags = []) {
+    const aiSuggestionFields = ['tag', 'category'];
+    const suggestedTags = aiSuggestionFields.flatMap((field) => {
+        const values = data?.suggestions?.[field];
+        return Array.isArray(values) ? values : [];
+    })
+        .map((value) => normalizeTagDisplay(String(value || '').trim()))
+        .filter(Boolean);
+
+    const normalizedCurrentTag = normalizeTagDisplay(String(currentTag || '').trim());
+    const customKnownTags = knownTags
+        .map((tag) => normalizeTagDisplay(String(tag || '').trim()))
+        .filter((tag) => tag && !GENERIC_BANK_TAGS.has(tag.toUpperCase()) && tag.toUpperCase() !== 'OTHER');
+
+    const suggestedTag = suggestedTags[0] || (normalizedCurrentTag && normalizedCurrentTag.toUpperCase() !== 'OTHER' ? normalizedCurrentTag : '');
+    
+    const isNewTag = normalizedCurrentTag && 
+                     normalizedCurrentTag.toUpperCase() !== 'OTHER' && 
+                     !customKnownTags.some(t => t.toUpperCase() === normalizedCurrentTag.toUpperCase());
+
+    const isGenericBank = GENERIC_BANK_TAGS.has(normalizedCurrentTag.toUpperCase());
+
+    const shouldAsk = suggestedTags.length > 0
+        || !normalizedCurrentTag
+        || normalizedCurrentTag.toUpperCase() === 'OTHER'
+        || (isGenericBank && customKnownTags.length > 0)
+        || isNewTag;
+
+    let text = 'ช่วยตรวจสอบหมวดหมู่ให้หน่อยครับ';
+    if (isNewTag) text = 'AI พบหมวดหมู่ใหม่ที่ไม่เคยมีมาก่อน (หรือพิมพ์ผิด) กรุณายืนยันครับ';
+    else if (isGenericBank) text = 'บิลนี้ดูเหมือนเป็นสลิปโอนเงินทั่วไป ช่วยระบุหมวดหมู่ที่ชัดเจนขึ้นให้หน่อยครับ';
+    else if (!normalizedCurrentTag || normalizedCurrentTag.toUpperCase() === 'OTHER') text = 'AI ไม่แน่ใจว่าบิลนี้คือหมวดหมู่อะไร ช่วยเลือกให้หน่อยครับ';
+    else if (suggestedTags.length > 0) text = 'AI มีหลายหมวดหมู่ที่น่าจะเป็นไปได้ ช่วยเลือกให้ตรงที่สุดครับ';
+
+    const seen = new Set();
+    const optionTags = [
+        suggestedTag,
+        ...suggestedTags,
+        ...customKnownTags,
+        ...(normalizedCurrentTag && normalizedCurrentTag.toUpperCase() !== 'OTHER' ? [normalizedCurrentTag] : [])
+    ].filter((tag) => {
+        if (!tag || seen.has(tag)) return false;
+        seen.add(tag);
+        return true;
+    });
+
+    return {
+        needsReview: shouldAsk,
+        suggestedTag,
+        optionTags,
+        text
+    };
+}
+
+function hasMeaningfulValue(value) {
+    if (value === null || value === undefined) return false;
+    const text = String(value).trim().toLowerCase();
+    return Boolean(text && !['null', 'n/a', 'na', 'unknown', 'other', '-'].includes(text));
+}
+
+function shouldRejectNonReceipt(data, parsedDate) {
+    if (!data || data.is_receipt_like === false) {
+        return {
+            reject: true,
+            reason: data?.rejection_reason || 'ภาพนี้ดูไม่ใช่บิลหรือสลิปที่ระบบรองรับ'
+        };
+    }
+
+    const billType = String(data?.bill_type || '').trim().toLowerCase();
+    const hasPrice = typeof data?.price === 'number' && data.price > 0;
+    const hasDate = Boolean(parsedDate);
+    const hasShop = hasMeaningfulValue(data?.shop);
+    const hasItems = hasMeaningfulValue(data?.items);
+
+    if (billType === 'other' && !hasPrice && !hasDate && !hasShop && !hasItems) {
+        return {
+            reject: true,
+            reason: 'ภาพนี้ไม่เหมือนบิลหรือสลิป จึงยังไม่รับบันทึกครับ'
+        };
+    }
+
+    return { reject: false, reason: '' };
+}
+
+function pickLargestPhotoVariant(photoSizes = []) {
+    if (!Array.isArray(photoSizes) || photoSizes.length === 0) return null;
+    return photoSizes[photoSizes.length - 1];
+}
+
+function pickOcrPhotoVariant(photoSizes = []) {
+    if (!Array.isArray(photoSizes) || photoSizes.length === 0) return null;
+
+    const sorted = [...photoSizes].sort((a, b) => {
+        const aSize = Math.max(a.width || 0, a.height || 0);
+        const bSize = Math.max(b.width || 0, b.height || 0);
+        return aSize - bSize;
+    });
+
+    return sorted.find((photo) => Math.max(photo.width || 0, photo.height || 0) >= OCR_TARGET_MAX_DIMENSION)
+        || sorted[sorted.length - 1];
+}
+
+async function fetchTelegramPhotoBuffer(ctx, photo) {
+    const file = await ctx.telegram.getFile(photo.file_id);
+    const url = `https://api.telegram.org/file/bot${ctx.telegram.token}/${file.file_path}`;
+    const response = await axios.get(url, { responseType: 'arraybuffer' });
+    return Buffer.from(response.data);
+}
+
+async function handlePhoto(ctx, name, userStates, mediaGroups) {
+    tracker.startTask();
+    const chatId = ctx.chat.id;
+    const largestPhoto = pickLargestPhotoVariant(ctx.message.photo);
+    const ocrPhoto = pickOcrPhotoVariant(ctx.message.photo) || largestPhoto;
+    const mediaGroupId = ctx.message.media_group_id;
+    const userCaption = ctx.message.caption ? ctx.message.caption.trim() : '';
+
+    try {
+        const buffer = await fetchTelegramPhotoBuffer(ctx, largestPhoto);
+        const ocrBuffer = ocrPhoto.file_id === largestPhoto.file_id
+            ? buffer
+            : await fetchTelegramPhotoBuffer(ctx, ocrPhoto);
+        const imageHash = crypto.createHash('md5').update(buffer).digest('hex');
+
+        // Duplicate Detection
+        const existing = await Bill.findOne({ imageHash, botName: name });
+        if (existing) return ctx.reply('⚠️ บิลนี้ถูกบันทึกไปแล้ว');
+
+        if (mediaGroupId) {
+            if (!mediaGroups.has(mediaGroupId)) {
+                mediaGroups.set(mediaGroupId, { images: [], timer: null, caption: userCaption });
+                ctx.reply('📥 กำลังรับกลุ่มรูปภาพ...');
+            } else if (userCaption) {
+                // In case the caption arrives on a subsequent image in the group
+                mediaGroups.get(mediaGroupId).caption = userCaption;
+            }
+            const group = mediaGroups.get(mediaGroupId);
+            group.images.push({ buffer, ocrBuffer, imageHash });
+
+            if (group.timer) clearTimeout(group.timer);
+            group.timer = setTimeout(async () => {
+                tracker.startTask(); // Group processing is a separate task
+                try {
+                    const totalImages = group.images.length;
+                    await ctx.reply(`⚙️ กำลังประมวลผล ${totalImages} รูปภาพ...`);
+                    
+                    let success = 0;
+                    let queue = [];
+                    let rejectedCount = 0;
+                    let successSummaries = [];
+                    for (const img of group.images) {
+                        const billId = new mongoose.Types.ObjectId();
+                        const fileName = `${billId}.jpg`;
+                        const localPath = await storage.saveLocally(img.buffer, name, fileName);
+
+                        const uploadPromise = storage.uploadToCloudinary(img.buffer, name, billId.toString())
+                            .then((res) => (res ? res.secure_url : null))
+                            .catch(() => null);
+                        const groupCaption = group.caption || '';
+                        const data = await ocr.extractBillInfo(img.ocrBuffer || img.buffer, groupCaption);
+                        if (data) {
+                            const date = parseDate(data.date);
+                            const rejection = shouldRejectNonReceipt(data, date);
+                            if (rejection.reject) {
+                                rejectedCount++;
+                                continue;
+                            }
+                            
+                            const knownTags = await getKnownTags();
+                            const categoryReview = buildCategoryReviewState(data, data.tag, knownTags);
+                            const reviewState = buildOcrReviewState(data, date);
+                            
+                            const cloudinaryUrl = await uploadPromise;
+                            const price = data.price || 0;
+                            const publicUrl = cloudinaryUrl || `http://upload.eaqdragon.com:82/images/${name}/${fileName}`;
+
+                            const billState = {
+                                _id: billId, botName: name, imagePath: localPath, fileName,
+                                price, date, stage: 'confirm_data', imageUrl: publicUrl,
+                                shopName: data.shop, items: data.items, tag: data.tag,
+                                ocrRawDateText: data.date, imageHash: img.imageHash,
+                                cloudinaryUrl, ocrText: JSON.stringify(data)
+                            };
+
+                            if (categoryReview.needsReview || reviewState.needsReview) {
+                                queue.push({ billState, categoryReview, reviewState });
+                                continue;
+                            }
+
+                            await new Bill({
+                                ...billState,
+                                totalPrice: price,
+                                timestamp: date || new Date(),
+                                confirmed: true,
+                                imageUrl: publicUrl
+                            }).save();
+                            success++;
+                            successSummaries.push(formatSavedBillMessage(billState, ''));
+                        }
+                    }
+                    mediaGroups.delete(mediaGroupId);
+                    
+                    if (success > 0) {
+                        const joinedSummaries = successSummaries.join('\n-----------------\n');
+                        await ctx.reply(`✅ บันทึกสำเร็จ ${success}/${totalImages} รายการ\n-----------------\n${joinedSummaries}`);
+                    }
+                    
+                    if (queue.length > 0) {
+                        await ctx.reply(`🔍 พบ ${queue.length} รายการที่ต้องการการยืนยัน... กำลังเริ่มตรวจสอบทีละรายการครับ`);
+                        // Set the album queue in state and start the first one
+                        const first = queue.shift();
+                        first.billState.albumQueue = queue;
+                        await triggerSequentialReview(ctx, first.billState, first.categoryReview, first.reviewState, userStates);
+                    }
+                    
+                    if (rejectedCount > 0) {
+                        await ctx.reply(`🚫 มี ${rejectedCount} รูปที่ดูไม่ใช่บิลหรือสลิป ระบบจึงไม่รับบันทึกครับ`);
+                    }
+                    if (rejectedCount > 0) {
+                        await ctx.reply(`🚫 มี ${rejectedCount} รูปที่ดูไม่ใช่บิลหรือสลิป ระบบจึงไม่รับบันทึกครับ`);
+                    }
+                } finally {
+                    tracker.endTask();
+                }
+            }, 4000);
+            return;
+        }
+
+        // Single Photo Logic
+        const billId = new mongoose.Types.ObjectId();
+        const fileName = `${billId}.jpg`;
+        const localPath = await storage.saveLocally(buffer, name, fileName);
+
+        await ctx.reply('🔍 ตรวจสอบบิล...');
+        const uploadPromise = storage.uploadToCloudinary(buffer, name, billId.toString())
+            .then((res) => (res ? res.secure_url : null))
+            .catch(() => null);
+        const data = await ocr.extractBillInfo(ocrBuffer || buffer, userCaption);
+        if (!data) return ctx.reply('❌ ไม่สามารถอ่านข้อมูลได้');
+        const date = parseDate(data.date);
+        const rejection = shouldRejectNonReceipt(data, date);
+        if (rejection.reject) {
+            return ctx.reply(`🚫 ${rejection.reason}`);
+        }
+        const cloudinaryUrl = await uploadPromise;
+
+        const price = data.price || 0;
+        // Apply learned corrections for this shop before anything else
+        const { data: correctedData, correctionApplied } = await applyCorrections(name, data);
+        // Preserve tag as returned from AI (may be Thai), fallback to OTHER
+        const rawTag = String(correctedData.tag || 'OTHER').trim();
+        const tag = normalizeTagDisplay(rawTag);
+        const knownTags = await getKnownTags();
+        let categoryReview = buildCategoryReviewState(correctedData, tag, knownTags);
+        // Trust a stored correction — no need to ask user to confirm category again
+        if (correctionApplied) {
+            categoryReview = { needsReview: false, suggestedTag: tag, optionTags: [tag] };
+        }
+        const reviewState = buildOcrReviewState(correctedData, date);
+        const rawDateText = correctedData.raw_date_text || correctedData.date || null;
+
+        const billState = { 
+            _id: billId, botName: name, fileName, imagePath: localPath,
+            price, date, shopName: correctedData.shop, items: correctedData.items, tag, 
+            ocrText: JSON.stringify(correctedData), cloudinaryUrl, stage: 'confirm_price', imageHash,
+            ocrReview: reviewState,
+            ocrRawDateText: rawDateText,
+            forceDateInput: !date,
+            suggestedPriceText: formatSuggestedPriceValue(price),
+            suggestedDateText: correctedData.date || '',
+            suggestedCategoryText: categoryReview.suggestedTag || tag || '',
+            categoryOptions: categoryReview.optionTags || []
+        };
+
+        const tagDisplay = tag !== 'OTHER' ? `🏷️ ประเภท: ${normalizeTagDisplay(tag)}\n` : '';
+        if (categoryReview.needsReview) {
+            userStates[chatId] = billState;
+            billState.stage = 'confirm_category';
+            const categoryHeader = categoryReview.suggestedTag
+                ? `🏷️ AI แนะนำหมวดหมู่: <b>${categoryReview.suggestedTag}</b>\n(กดปุ่มด้านล่างเพื่อยืนยัน หรือพิมพ์ชื่อภาษาไทยถ้าต้องการตั้งชื่อเอง)`
+                : '🏷️ AI ยังไม่มั่นใจหมวดหมู่ของบิลนี้\n(เลือกหมวดที่มีอยู่ หรือพิมพ์ชื่อภาษาไทยเพื่อสร้างใหม่)';
+            await ctx.reply(
+                `${categoryHeader}\n🏢 ร้าน: ${correctedData.shop || 'ไม่ระบุ'}\n🛒 รายการ: ${correctedData.items || 'ไม่ระบุ'}`,
+                { parse_mode: 'HTML', ...buildCategorySuggestionKeyboard(categoryReview.suggestedTag, categoryReview.optionTags) }
+            );
+            return;
+        }
+
+        if (!reviewState.needsReview) {
+            const url = cloudinaryUrl || `http://upload.eaqdragon.com:82/images/${name}/${fileName}`;
+            const bill = await new Bill({
+                ...billState,
+                totalPrice: billState.price,
+                timestamp: billState.date || new Date(),
+                confirmed: true,
+                imageUrl: url
+            }).save();
+            
+            const isNewTag = await checkIsNewTagForSample(billState.tag);
+            if (isNewTag && billState.imagePath && fs.existsSync(billState.imagePath)) {
+                await ctx.reply(formatSavedBillMessage(billState, '✅ บันทึกอัตโนมัติแล้ว'), mainMenu);
+                const trainKeyboard = Markup.inlineKeyboard([
+                    [Markup.button.callback('✅ บันทึกเป็นตัวอย่าง', `train_new_tag:${bill._id}`)]
+                ]);
+                await ctx.reply(`🆕 พบหมวดหมู่ใหม่: <b>${billState.tag}</b>\nต้องการใช้บิลนี้เป็นตัวอย่างสอน AI ไหมครับ?`, { parse_mode: 'HTML', ...trainKeyboard });
+            } else {
+                await ctx.reply(formatSavedBillMessage(billState, '✅ บันทึกอัตโนมัติแล้ว'), mainMenu);
+            }
+            return;
+        }
+
+        userStates[chatId] = billState;
+
+        if (reviewState.fields.includes('price')) {
+            const reviewHeader = `${reviewState.text}\n${rawDateText ? `🧾 วันที่ที่อ่านได้: ${rawDateText}\n` : ''}\n`;
+            await ctx.reply(
+                `${reviewHeader}${tagDisplay}🏢 ร้าน: ${data.shop}\n🛒 รายการ: ${data.items}\n💰 AI แนะนำยอดเงิน: ${price.toLocaleString()} บาท\nเลือกค่าที่ต้องการใช้ได้เลยครับ`,
+                buildPriceSuggestionKeyboard(price)
+            );
+            return;
+        }
+
+        await askDate(ctx, billState);
+
+    } catch (err) {
+        logger.error('[Handler] Photo Error: %s', err.message);
+        ctx.reply('❌ เกิดข้อผิดพลาดในการประมวลผลรูปภาพ');
+    } finally {
+        tracker.endTask();
+    }
+}
+
+async function sendExcel(ctx, bills, fileName) {
+    const workbook = new ExcelJS.Workbook();
+    const worksheet = workbook.addWorksheet('Bills');
+    worksheet.columns = [
+        { header: 'วันที่ (ในบิล)', key: 'date', width: 20 },
+        { header: 'วันที่บันทึก', key: 'created', width: 20 },
+        { header: 'หมวดหมู่/Tag', key: 'tag', width: 15 },
+        { header: 'ร้านค้า', key: 'shop', width: 25 },
+        { header: 'รายการ', key: 'items', width: 40 },
+        { header: 'ยอดเงิน (บาท)', key: 'price', width: 15 },
+        { header: 'ลิงก์รูปภาพ', key: 'url', width: 50 }
+    ];
+    bills.forEach(b => worksheet.addRow({ 
+        date: b.timestamp.toLocaleString('th-TH'), 
+        created: b.createdAt ? b.createdAt.toLocaleString('th-TH') : '',
+        tag: b.tag || 'OTHER',
+        shop: b.shopName || 'Unknown',
+        items: b.items || 'N/A',
+        price: b.totalPrice, 
+        url: b.imageUrl || 'N/A' 
+    }));
+    const buffer = await workbook.xlsx.writeBuffer();
+    await ctx.replyWithDocument({ source: buffer, filename: `${fileName}.xlsx` });
+}
+
+async function checkIsNewTagForSample(tag) {
+    const trimmedTag = String(tag || '').trim();
+    if (!trimmedTag || trimmedTag.toUpperCase() === 'OTHER') return false;
+
+    const sampleDir = path.join(process.cwd(), 'samplebills');
+    try {
+        const files = fs.existsSync(sampleDir) ? fs.readdirSync(sampleDir) : [];
+        const tagKey = trimmedTag.toUpperCase();
+        return !files.some(
+            (f) => path.parse(f).name.split('_')[0].toUpperCase() === tagKey
+        );
+    } catch (err) {
+        return false;
+    }
+}
+
+async function finalizeBill(ctx, state, userStates, mainMenu) {
+    const url = state.cloudinaryUrl || `http://upload.eaqdragon.com:82/images/${state.botName}/${state.fileName}`;
+    const bill = await new Bill({ ...state, totalPrice: state.price, timestamp: state.date || new Date(), confirmed: true, imageUrl: url }).save();
+    
+    const isNewTag = await checkIsNewTagForSample(state.tag);
+    if (isNewTag && state.imagePath && fs.existsSync(state.imagePath)) {
+        await ctx.reply(formatSavedBillMessage(state, '✅ บันทึกแล้ว'), mainMenu);
+        const trainKeyboard = Markup.inlineKeyboard([
+            [Markup.button.callback('✅ บันทึกเป็นตัวอย่าง', `train_new_tag:${bill._id}`)]
+        ]);
+        await ctx.reply(`🆕 พบหมวดหมู่ใหม่: <b>${state.tag}</b>\nต้องการใช้บิลนี้เป็นตัวอย่างสอน AI ไหมครับ?`, { parse_mode: 'HTML', ...trainKeyboard });
+    } else {
+        await ctx.reply(formatSavedBillMessage(state, '✅ บันทึกแล้ว'), mainMenu);
+    }
+
+    // Sequential Review Logic
+    if (state.albumQueue && state.albumQueue.length > 0) {
+        const nextTask = state.albumQueue.shift();
+        nextTask.billState.albumQueue = state.albumQueue;
+        const remaining = nextTask.billState.albumQueue.length;
+        const progressMsg = remaining > 0 ? `⏭️ มาดูรายการถัดไปครับ (เหลืออีก ${remaining} รายการในคิว)` : `⏭️ มาดูรายการสุดท้ายในอัลบั้มนี้ครับ`;
+        await ctx.reply(progressMsg);
+        await triggerSequentialReview(ctx, nextTask.billState, nextTask.categoryReview, nextTask.reviewState, userStates);
+    } else {
+        delete userStates[ctx.chat.id];
+    }
+}
+
+async function handleTrainNewTagAction(ctx) {
+    try {
+        const billId = ctx.match[1];
+        
+        const bill = await Bill.findById(billId);
+        if (!bill) {
+            await ctx.answerCbQuery('ไม่พบรูปภาพ หรือรูปถูกลบไปแล้ว');
+            return ctx.editMessageText(`⚠️ ไม่สามารถบันทึกตัวอย่างได้ เนื่องจากไม่พบข้อมูลบิล`, { parse_mode: 'HTML' });
+        }
+        
+        const tag = bill.tag;
+
+        if (!bill.imagePath || !fs.existsSync(bill.imagePath)) {
+            await ctx.answerCbQuery('ไม่พบรูปภาพ หรือรูปถูกลบไปแล้ว');
+            return ctx.editMessageText(`⚠️ ไม่สามารถบันทึกตัวอย่างสำหรับ <b>${tag}</b> ได้ เนื่องจากไม่พบรูปภาพ`, { parse_mode: 'HTML' });
+        }
+
+        const buffer = fs.readFileSync(bill.imagePath);
+        await storage.saveSample(buffer, tag);
+        clearKnownTagsCache();
+        
+        await ctx.answerCbQuery('บันทึกตัวอย่างสำเร็จ');
+        await ctx.editMessageText(`✅ บันทึกบิลนี้เป็นตัวอย่างสำหรับหมวดหมู่ <b>${tag}</b> เรียบร้อยแล้ว!\n🤖 AI จะเรียนรู้จากบิลนี้ในครั้งต่อไปครับ`, { parse_mode: 'HTML' });
+    } catch (err) {
+        logger.error('[Handler] Train New Tag Error: %s', err.message);
+        await ctx.answerCbQuery('เกิดข้อผิดพลาด');
+    }
+}
+
+async function askManualPrice(ctx, state) {
+    state.stage = 'manual_price';
+    await ctx.reply('💰 กรุณาพิมพ์ยอดเงินใหม่ เช่น 54 หรือ 54.25', cancelMenu);
+}
+
+async function askManualCategory(ctx, state) {
+    state.stage = 'manual_category';
+    await ctx.reply('🏷️ กรุณาพิมพ์หมวดหมู่ใหม่ เช่น ของกิน, SCB, วิลล่ามาร์เก็ต', cancelMenu);
+}
+
+async function askDate(ctx, state) {
+    state.stage = 'confirm_date';
+    const reviewLines = [];
+
+    if (state.ocrReview?.needsReview && state.ocrReview.fields.includes('date')) {
+        reviewLines.push('⚠️ AI ยังไม่มั่นใจวันที่/ปีของบิลนี้ กรุณาตรวจสอบก่อนบันทึก');
+    }
+    if (state.ocrRawDateText) {
+        reviewLines.push(`🧾 วันที่ที่อ่านได้: ${state.ocrRawDateText}`);
+    }
+    if (state.forceDateInput) {
+        reviewLines.push(`📅 กรุณาพิมพ์วันที่ในบิลใหม่ เช่น ${DATE_INPUT_EXAMPLE}`);
+        state.stage = 'manual_date';
+        await ctx.reply(reviewLines.join('\n'), cancelMenu);
+        return;
+    }
+
+    const dateStr = state.date ? state.date.toLocaleString('th-TH') : 'ยังไม่ระบุ';
+    state.suggestedDateText = state.suggestedDateText || (state.date ? `${padDateNumber(state.date.getDate())}/${padDateNumber(state.date.getMonth() + 1)}/${state.date.getFullYear()} ${padDateNumber(state.date.getHours())}:${padDateNumber(state.date.getMinutes())}` : '');
+    const reviewPrefix = reviewLines.length > 0 ? `${reviewLines.join('\n')}\n\n` : '';
+    await ctx.reply(
+        `${reviewPrefix}📅 AI แนะนำวันที่: ${dateStr}\nเลือกค่าที่ต้องการใช้ได้เลยครับ`,
+        buildDateSuggestionKeyboard(state.suggestedDateText || dateStr)
+    );
+}
+
+function padDateNumber(value) {
+    return String(value).padStart(2, '0');
+}
+
+function parseDate(str) {
+    if (!str) return null;
+    const parts = str.match(/^\s*(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:\s+(\d{1,2}):(\d{2}))?\s*$/);
+    if (!parts) return null;
+
+    let year = Number(parts[3]);
+    if (year >= 2400) {
+        year -= 543;
+    }
+
+    const month = Number(parts[2]);
+    const day = Number(parts[1]);
+    const hour = parts[4] !== undefined ? Number(parts[4]) : 0;
+    const minute = parts[5] !== undefined ? Number(parts[5]) : 0;
+
+    if ([year, month, day, hour, minute].some((value) => Number.isNaN(value))) return null;
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+
+    const date = new Date(year, month - 1, day, hour, minute);
+    if (
+        date.getFullYear() !== year
+        || date.getMonth() !== month - 1
+        || date.getDate() !== day
+        || date.getHours() !== hour
+        || date.getMinutes() !== minute
+    ) {
+        return null;
+    }
+
+    return date;
+}
+
+async function handleSamplePhoto(ctx, userStates) {
+    const chatId = ctx.chat.id;
+    const state = userStates[chatId];
+    if (!state || state.stage !== 'awaiting_sample') return;
+
+    const photo = pickOcrPhotoVariant(ctx.message.photo) || pickLargestPhotoVariant(ctx.message.photo);
+    try {
+        const buffer = await fetchTelegramPhotoBuffer(ctx, photo);
+
+        await storage.saveSample(buffer, state.tagName);
+        clearKnownTagsCache();
+        delete userStates[chatId];
+        await ctx.reply(`✅ เพิ่มตัวอย่างหมวดหมู่ <b>${state.tagName.toUpperCase()}</b> เรียบร้อยแล้ว!\n🤖 ตอนนี้ AI รู้จักรูปแบบบิลนี้แล้วครับ`, { parse_mode: 'HTML', ...mainMenu });
+    } catch (err) {
+        logger.error('[Handler] Sample Photo Error: %s', err.message);
+        ctx.reply('❌ เกิดข้อผิดพลาดในการบันทึกตัวอย่าง');
+    }
+}
+
+async function triggerSequentialReview(ctx, billState, categoryReview, reviewState, userStates) {
+    const chatId = ctx.chat.id;
+    const { name } = ctx.botConfig || { name: billState.botName };
+    const tagDisplay = billState.tag ? `🏷️ หมวด: <b>${billState.tag}</b>\n` : '';
+
+    // Show the photo for the current task
+    if (billState.imageUrl) {
+        await ctx.replyWithPhoto(billState.imageUrl, { caption: '🖼️ รูปภาพสำหรับรายการที่ต้องการตรวจสอบ' });
+    }
+
+    if (categoryReview.needsReview) {
+        billState.stage = 'confirm_category';
+        billState.suggestedTag = categoryReview.suggestedTag;
+        billState.optionTags = categoryReview.optionTags;
+        userStates[chatId] = billState;
+
+        const categoryHeader = `🏷️ ${categoryReview.text}`;
+        await ctx.reply(
+            `${categoryHeader}\n🏢 ร้าน: ${billState.shopName || 'ไม่ระบุ'}\n🛒 รายการ: ${billState.items || 'ไม่ระบุ'}`,
+            { parse_mode: 'HTML', ...buildCategorySuggestionKeyboard(categoryReview.suggestedTag, categoryReview.optionTags) }
+        );
+        return;
+    }
+
+    if (reviewState.fields.includes('price')) {
+        billState.stage = 'confirm_price';
+        userStates[chatId] = billState;
+        const reviewHeader = `${reviewState.text}\n${billState.ocrRawDateText ? `🧾 วันที่ที่อ่านได้: ${billState.ocrRawDateText}\n` : ''}\n`;
+        await ctx.reply(
+            `${reviewHeader}${tagDisplay}🏢 ร้าน: ${billState.shopName}\n🛒 รายการ: ${billState.items}\n💰 AI แนะนำยอดเงิน: ${billState.price.toLocaleString()} บาท\nเลือกค่าที่ต้องการใช้ได้เลยครับ`,
+            buildPriceSuggestionKeyboard(billState.price)
+        );
+        return;
+    }
+
+    userStates[chatId] = billState;
+    await askDate(ctx, billState);
+}
+
+module.exports = {
+    handlePhoto,
+    handleSamplePhoto,
+    sendExcel,
+    parseDate,
+    finalizeBill,
+    askDate,
+    askManualPrice,
+    askManualCategory,
+    handleTrainNewTagAction,
+    DATE_INPUT_EXAMPLE
+};

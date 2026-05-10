@@ -1,67 +1,109 @@
 const mongoose = require('mongoose');
-// Fix for Node 18 global crypto
-if (!global.crypto) { global.crypto = require('crypto'); }
-
+const logger = require('./src/logger');
 const config = require('./src/config');
 const { createBot } = require('./src/bot');
 const { initScheduler } = require('./src/scheduler');
 
+// Fix for Node 18 global crypto
+if (!global.crypto) { global.crypto = require('crypto'); }
+
 const activeBots = [];
 
+// Global Error Handlers
+process.on('unhandledRejection', (reason, promise) => {
+    logger.error('Unhandled Rejection at:', promise, 'reason:', reason);
+});
+
+process.on('uncaughtException', (error) => {
+    logger.error('Uncaught Exception:', error);
+    // Give logs time to flush before exiting
+    setTimeout(() => process.exit(1), 1000);
+});
+
 async function start() {
+    logger.info('🚀 Starting production bill management system...');
+
     try {
         await mongoose.connect(config.mongoUri);
-        console.log('✅ Connected to MongoDB');
+        logger.info('✅ Connected to MongoDB');
     } catch (err) {
-        console.error('❌ MongoDB connection error:', err.message);
-        // Don't exit - retry is handled by mongoose internally
+        logger.error('❌ MongoDB connection error: %s', err.message);
     }
 
-    console.log('Initializing bots...');
     let launched = 0;
 
-    for (const botConfig of config.bots) {
-        const bot = createBot(botConfig);
-        if (!bot) continue;
+    // Use standardized bot names or tokens
+    config.botTokens.forEach((token, index) => {
+        const botName = `Bot-${index + 1}`;
+        const bot = createBot({ token, name: botName });
+        
+        if (!bot) return;
 
-        // Do NOT await bot.launch() — it's a long-polling loop that never resolves
         bot.launch()
-            .then(() => {
-                console.log(`✅ Bot "${botConfig.name}" is running.`);
-            })
+            .then(() => logger.info(`✅ Bot "${botName}" is running.`))
             .catch((err) => {
                 if (err.message.includes('409')) {
-                    console.error(`⚠️  Bot "${botConfig.name}" skipped: another instance already running (409).`);
-                } else if (err.message.includes('404')) {
-                    console.error(`⚠️  Bot "${botConfig.name}" skipped: invalid token (404).`);
+                    logger.warn(`⚠️ Bot "${botName}" skipped: Conflict (already running).`);
                 } else {
-                    console.error(`❌ Bot "${botConfig.name}" failed:`, err.message);
+                    logger.error(`❌ Bot "${botName}" failed: %s`, err.message);
                 }
             });
 
         activeBots.push(bot);
         launched++;
-        console.log(`🤖 Bot "${botConfig.name}" starting...`);
-    }
+        logger.info(`🤖 Bot "${botName}" initializing...`);
+    });
 
     if (launched === 0) {
-        console.error('❌ No bots launched. Check your BOT_TOKEN values and ensure no duplicate instances are running.');
-        // Still don't exit - let the process stay alive so Docker doesn't restart-loop
+        logger.error('❌ No bots launched. Check BOT_TOKENS.');
     } else {
-        console.log(`🚀 ${launched} bot(s) running.`);
         initScheduler(activeBots);
+        logger.info('⏰ Scheduler initialized.');
     }
+
+    // Lightweight Health Check Server
+    const http = require('http');
+    http.createServer((req, res) => {
+        if (req.url === '/health') {
+            const dbState = mongoose.connection.readyState;
+            if (dbState === 1) { // Connected
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ status: 'healthy', bots: activeBots.length }));
+            } else {
+                res.writeHead(503, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ status: 'unhealthy', db: dbState }));
+            }
+        } else {
+            res.writeHead(404);
+            res.end();
+        }
+    }).listen(config.port || 3000, () => {
+        logger.info(`🏥 Health check server running on port ${config.port || 3000}`);
+    });
 }
 
-// Graceful shutdown
-const stopBots = (signal) => {
-    console.log(`\nReceived ${signal}. Stopping bots...`);
-    activeBots.forEach(bot => bot.stop(signal));
-    mongoose.disconnect();
-    process.exit(0);
-};
-
-process.once('SIGINT', () => stopBots('SIGINT'));
-process.once('SIGTERM', () => stopBots('SIGTERM'));
-
 start();
+
+const tracker = require('./src/utils/tracker');
+
+// Graceful Shutdown
+async function gracefulShutdown(signal) {
+    logger.info(`Received ${signal}. Shutting down gracefully...`);
+    
+    // 1. Stop accepting new requests
+    for (const bot of activeBots) {
+        bot.stop(signal);
+    }
+    
+    // 2. Wait for active OCR/AI tasks to finish
+    await tracker.waitForTasks(15000); // 15s timeout
+    
+    // 3. Close DB
+    await mongoose.connection.close();
+    
+    logger.info('👋 Shutdown complete.');
+    process.exit(0);
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));

@@ -1,48 +1,582 @@
 const { Telegraf, Markup } = require('telegraf');
-const mongoose = require('mongoose');
-const ExcelJS = require('exceljs');
-const axios = require('axios');
-const storage = require('./storage');
-const config = require('./config');
-const ocr = require('./ocr');
-const fs = require('fs-extra');
-const path = require('path');
-const crypto = require('crypto');
 const Bill = require('./models/Bill');
 const Subscriber = require('./models/Subscriber');
-const { parseUserIntent } = require('./ai');
-const { getReport, sendBillProofs } = require('./reports');
+const logger = require('./logger');
+const storage = require('./storage');
+const { getReport, getCategoryBreakdown, sendBillProofs } = require('./reports');
+const { generateSpendChartBuffer } = require('./utils/visuals');
+const { parseUserIntent, looksLikeFinancialQuery, generateFinancialInsights } = require('./ai');
+const { mainMenu, billMenu, recordMenu, confirmKeyboard } = require('./bot/menus');
+const { handlePhoto, handleSamplePhoto, sendExcel, parseDate, finalizeBill, askDate, askManualPrice, askManualCategory, handleTrainNewTagAction, DATE_INPUT_EXAMPLE } = require('./bot/handlers');
+const { saveCorrection } = require('./utils/corrections');
 
-const userStates = {};
-const mediaGroups = new Map();
-
-function parseCustomDate(str) {
-    if (!str) return null;
-    const parts = str.match(/(\d{1,2})[/-](\d{1,2})[/-](\d{4})\s*(\d{1,2}):(\d{2})/);
-    if (!parts) return null;
-    const d = new Date(parts[3], parts[2] - 1, parts[1], parts[4], parts[5]);
-    return isNaN(d.getTime()) ? null : d;
-}
-
+/**
+ * Bot Factory: Creates a configured Telegraf instance.
+ */
 function createBot(botConfig) {
     const { name, token } = botConfig;
     if (!token) return null;
+
+    const userStates = {};
+    const mediaGroups = new Map();
+    const manageSessions = new Map();
     const bot = new Telegraf(token);
+    bot.botName = name;
+    const MANAGE_PAGE_SIZE = 5;
+    const MANAGE_SESSION_LIMIT = 100;
 
-    const mainMenu = Markup.keyboard([
-        ['📊 ดูตามวันที่ในใบเสร็จ', '📝 ดูตามวันที่บันทึก'],
-        ['📥 ดาวน์โหลด Excel ทั้งหมด', '🔍 ค้นหาด่วน']
-    ]).resize();
+    function runInBackground(task, label) {
+        Promise.resolve()
+            .then(task)
+            .catch((error) => logger.error(`[Bot] ${label}: ${error.message}`));
+    }
 
-    const billMenu = Markup.keyboard([
-        ['📈 สรุปยอดวันนี้', '🗓️ ยอดเดือนนี้'],
-        ['📅 ยอดรายปี', '🔙 กลับเมนูหลัก']
-    ]).resize();
+    function escapeRegex(value) {
+        return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
 
-    const recordMenu = Markup.keyboard([
-        ['🆕 บันทึกวันนี้', '🗓️ บันทึกเดือนนี้'],
-        ['📅 บันทึกรายปี', '🔙 กลับเมนูหลัก']
-    ]).resize();
+    function normalizeEntityText(value) {
+        return String(value || '')
+            .toLowerCase()
+            .replace(/[^\p{L}\p{N}]+/gu, '');
+    }
+
+    function levenshteinDistance(a, b) {
+        if (a === b) return 0;
+        if (!a.length) return b.length;
+        if (!b.length) return a.length;
+
+        const prev = Array.from({ length: b.length + 1 }, (_, index) => index);
+        const next = new Array(b.length + 1);
+
+        for (let i = 0; i < a.length; i++) {
+            next[0] = i + 1;
+            for (let j = 0; j < b.length; j++) {
+                const cost = a[i] === b[j] ? 0 : 1;
+                next[j + 1] = Math.min(
+                    next[j] + 1,
+                    prev[j + 1] + 1,
+                    prev[j] + cost
+                );
+            }
+            for (let j = 0; j < prev.length; j++) prev[j] = next[j];
+        }
+
+        return prev[b.length];
+    }
+
+    function scoreEntityMatch(term, candidate) {
+        const normalizedTerm = normalizeEntityText(term);
+        const normalizedCandidate = normalizeEntityText(candidate);
+        if (!normalizedTerm || !normalizedCandidate) return 0;
+        if (normalizedTerm === normalizedCandidate) return 1;
+        if (normalizedCandidate.includes(normalizedTerm) || normalizedTerm.includes(normalizedCandidate)) {
+            return Math.min(normalizedTerm.length, normalizedCandidate.length) / Math.max(normalizedTerm.length, normalizedCandidate.length);
+        }
+        const maxLength = Math.max(normalizedTerm.length, normalizedCandidate.length);
+        if (!maxLength) return 0;
+        return 1 - (levenshteinDistance(normalizedTerm, normalizedCandidate) / maxLength);
+    }
+
+    async function resolveEntityRequest(searchTerm) {
+        const [tags, shops] = await Promise.all([
+            Bill.distinct('tag', { botName: name, confirmed: true, tag: { $nin: [null, ''] } }),
+            Bill.distinct('shopName', { botName: name, confirmed: true, shopName: { $nin: [null, ''] } })
+        ]);
+
+        const candidates = [
+            ...tags.map((value) => ({ type: 'tag', value })),
+            ...shops.map((value) => ({ type: 'shop', value }))
+        ]
+            .map((entry) => ({ ...entry, score: scoreEntityMatch(searchTerm, entry.value) }))
+            .filter((entry) => entry.score >= 0.35)
+            .sort((a, b) => b.score - a.score);
+
+        const best = candidates[0] || null;
+        if (best && best.score >= 0.92) {
+            return { mode: 'resolved', type: best.type, value: best.value, score: best.score, suggestions: candidates.slice(0, 5) };
+        }
+
+        if (best && best.score >= 0.72 && best.type === 'shop') {
+            return { mode: 'resolved', type: best.type, value: best.value, score: best.score, suggestions: candidates.slice(0, 5) };
+        }
+
+        return { mode: 'suggest', suggestions: candidates.slice(0, 5) };
+    }
+
+    function parsePriceInput(text) {
+        if (typeof text !== 'string') return NaN;
+        const normalized = text.replace(/[^0-9.,-]/g, '').replace(/,/g, '');
+        return parseFloat(normalized);
+    }
+
+    function pruneManageSessions() {
+        if (manageSessions.size <= MANAGE_SESSION_LIMIT) return;
+
+        const oldestSessions = [...manageSessions.entries()]
+            .sort((a, b) => (a[1].createdAt || 0) - (b[1].createdAt || 0));
+
+        while (manageSessions.size > MANAGE_SESSION_LIMIT && oldestSessions.length > 0) {
+            const [sessionId] = oldestSessions.shift();
+            manageSessions.delete(sessionId);
+        }
+    }
+
+    async function deleteBillRecordAndAssets(billId) {
+        const bill = await Bill.findById(billId);
+        if (!bill) return false;
+
+        await storage.deleteBillAssets(bill);
+        await Bill.deleteOne({ _id: bill._id });
+        return true;
+    }
+
+    function createManageSession({ startDate, endDate, filterType, tag = null, shopName = null, label = null, extraQuery = {}, sortOption = null, limit = null }) {
+        const sessionId = Math.random().toString(36).slice(2, 10);
+        // Serialize RegExp in extraQuery for storage
+        const serializableExtra = {};
+        for (const [k, v] of Object.entries(extraQuery)) {
+            serializableExtra[k] = v instanceof RegExp ? { $regex: v.source, $options: v.flags } : v;
+        }
+        manageSessions.set(sessionId, {
+            startDate: new Date(startDate).toISOString(),
+            endDate: new Date(endDate).toISOString(),
+            filterType,
+            tag: tag ? tag.toUpperCase() : null,
+            shopName: shopName || null,
+            label,
+            extraQuery: serializableExtra,
+            sortOption,
+            limit: limit || null,
+            proofMessageIds: [],
+            createdAt: Date.now()
+        });
+        pruneManageSessions();
+        return sessionId;
+    }
+
+    function getManageSession(sessionId) {
+        const session = manageSessions.get(sessionId);
+        if (!session) return null;
+        session.lastAccessedAt = Date.now();
+        return session;
+    }
+
+    function buildManageQuery(session) {
+        const dateField = session.filterType === 'createdAt' ? 'createdAt' : 'timestamp';
+        // Deserialize any stored $regex back into RegExp
+        const restoredExtra = {};
+        for (const [k, v] of Object.entries(session.extraQuery || {})) {
+            if (v && typeof v === 'object' && v.$regex) {
+                restoredExtra[k] = new RegExp(v.$regex, v.$options || '');
+            } else {
+                restoredExtra[k] = v;
+            }
+        }
+        const query = {
+            botName: name,
+            confirmed: true,
+            [dateField]: {
+                $gte: new Date(session.startDate),
+                $lte: new Date(session.endDate)
+            },
+            ...restoredExtra
+        };
+
+        if (session.tag) query.tag = session.tag;
+        if (session.shopName) query.shopName = new RegExp(`^${escapeRegex(session.shopName)}$`, 'i');
+        return { query, dateField, sortOption: session.sortOption || null, limit: session.limit || null };
+    }
+
+    function formatManageDate(dateValue) {
+        return dateValue ? new Date(dateValue).toLocaleString('th-TH') : '-';
+    }
+
+    function buildManageHeader(session, totalCount, page, totalPages, notice = null) {
+        const scopeLabel = session.filterType === 'createdAt' ? 'วันที่บันทึก' : 'วันที่ในบิล';
+        const lines = [];
+
+        if (notice) lines.push(`✅ ${notice}`);
+        lines.push('<b>⚙️ จัดการรายการ</b>');
+        if (session.label) lines.push(`📝 ${session.label}`);
+        lines.push(`📄 <b>พบ:</b> ${totalCount} รายการ`);
+        lines.push(`📚 <b>หน้า:</b> ${page + 1}/${totalPages}`);
+        lines.push(`🗂️ <b>อ้างอิง:</b> ${scopeLabel}`);
+        if (session.tag) lines.push(`🏷️ <b>หมวด:</b> ${session.tag}`);
+        if (session.shopName) lines.push(`🏪 <b>ร้าน:</b> ${session.shopName}`);
+
+        return lines.join('\n');
+    }
+
+    function buildManageListText(session, bills, totalCount, page, totalPages, dateField, notice = null) {
+        const header = buildManageHeader(session, totalCount, page, totalPages, notice);
+        const lines = [header, ''];
+
+        if (bills.length === 0) {
+            lines.push('📭 ไม่พบรายการในช่วงนี้แล้วครับ');
+            return lines.join('\n');
+        }
+
+        const pageTotal = bills.reduce((sum, b) => sum + (b.totalPrice || 0), 0);
+
+        bills.forEach((bill, index) => {
+            const itemNumber = (page * MANAGE_PAGE_SIZE) + index + 1;
+            const title = bill.shopName || '🛒 ไม่ทราบร้าน';
+            const amount = bill.totalPrice.toLocaleString();
+            const dateText = formatManageDate(bill[dateField]);
+            const tagText = bill.tag || '📦 อื่นๆ';
+            
+            lines.push(
+                `<code>[${itemNumber}]</code> <b>${title}</b>\n` +
+                `💰 <b>${amount}</b> บาท | 📅 ${dateText}\n` +
+                `🏷️ <code>${tagText}</code>\n`
+            );
+        });
+
+        lines.push(`<code>————————————————————————</code>`);
+        lines.push(`💵 <b>ยอดรวมหน้านี้:</b> <code>${pageTotal.toLocaleString()}</code> บาท`);
+
+        return lines.join('\n');
+    }
+
+    function buildManageDetailText(bill, notice = null) {
+        const lines = [];
+
+        if (notice) lines.push(`✨ <b>${notice}</b>\n`);
+        lines.push('<b>🔍 ตรวจสอบรายการ</b>');
+        lines.push(`<code>————————————————————————</code>`);
+        lines.push(`🏢 <b>ร้าน:</b> <code>${bill.shopName || 'ไม่ทราบร้าน'}</code>`);
+        lines.push(`💰 <b>ยอดเงิน:</b> <code>${bill.totalPrice.toLocaleString()}</code> บาท`);
+        lines.push(`🏷️ <b>หมวดหมู่:</b> <code>${bill.tag || 'OTHER'}</code>`);
+        lines.push(`📅 <b>วันที่บิล:</b> ${formatManageDate(bill.timestamp)}`);
+        lines.push(`📝 <b>บันทึกเมื่อ:</b> ${formatManageDate(bill.createdAt)}`);
+        lines.push(`📑 <b>รายการ:</b> ${bill.items || '-'}`);
+        lines.push(`<code>————————————————————————</code>`);
+        lines.push('💡 <i>เลือกแก้ไขข้อมูลได้จากปุ่มด้านล่างครับ</i>');
+
+        return lines.join('\n');
+    }
+
+    async function updateInteractiveMessage(ctx, text, keyboard) {
+        const extra = { parse_mode: 'HTML', ...keyboard };
+        const message = ctx.callbackQuery?.message;
+
+        try {
+            if (message?.photo) {
+                return await ctx.editMessageCaption(text, extra);
+            }
+            return await ctx.editMessageText(text, extra);
+        } catch (error) {
+            logger.warn('[Bot] Interactive message update failed: %s', error.message);
+            return ctx.reply(text, extra);
+        }
+    }
+
+    async function updateInteractiveMessageById(chatId, messageId, text, keyboard) {
+        const extra = { parse_mode: 'HTML', ...keyboard };
+        try {
+            return await bot.telegram.editMessageText(chatId, messageId, undefined, text, extra);
+        } catch (error) {
+            logger.warn('[Bot] Interactive message update by id failed: %s', error.message);
+            return bot.telegram.sendMessage(chatId, text, extra);
+        }
+    }
+
+    async function loadManagePage(sessionId, requestedPage = 0) {
+        const session = getManageSession(sessionId);
+        if (!session) return null;
+
+        const { query, dateField, sortOption, limit: sessionLimit } = buildManageQuery(session);
+        let totalCount = await Bill.countDocuments(query);
+        // If session has a limit (e.g. sort queries), cap the total
+        if (sessionLimit && totalCount > sessionLimit) totalCount = sessionLimit;
+        const totalPages = Math.max(1, Math.ceil(totalCount / MANAGE_PAGE_SIZE));
+        const safePage = Math.min(Math.max(Number(requestedPage) || 0, 0), totalPages - 1);
+        let dbQuery = Bill.find(query)
+            .sort(sortOption || { [dateField]: -1 })
+            .skip(safePage * MANAGE_PAGE_SIZE)
+            .limit(MANAGE_PAGE_SIZE);
+        // Extra safety: never go past sessionLimit
+        if (sessionLimit) {
+            const remaining = sessionLimit - (safePage * MANAGE_PAGE_SIZE);
+            if (remaining <= 0) return { session, query, dateField, totalCount, totalPages, page: safePage, bills: [] };
+            dbQuery = Bill.find(query)
+                .sort(sortOption || { [dateField]: -1 })
+                .skip(safePage * MANAGE_PAGE_SIZE)
+                .limit(Math.min(MANAGE_PAGE_SIZE, remaining));
+        }
+        const bills = await dbQuery;
+
+        return {
+            session,
+            query,
+            dateField,
+            totalCount,
+            totalPages,
+            page: safePage,
+            bills
+        };
+    }
+
+    async function renderManageList(ctx, sessionId, requestedPage = 0, notice = null) {
+        const pageData = await loadManagePage(sessionId, requestedPage);
+        if (!pageData) {
+            await ctx.answerCbQuery('ลิงก์จัดการหมดอายุแล้ว');
+            return ctx.reply('ลิงก์จัดการหมดอายุแล้วครับ ลองกดปุ่ม "จัดการรายการที่พบ" ใหม่อีกครั้ง');
+        }
+
+        const { session, bills, totalCount, totalPages, page, dateField } = pageData;
+        const text = buildManageListText(session, bills, totalCount, page, totalPages, dateField, notice);
+        
+        const rows = [];
+        for (let i = 0; i < bills.length; i += 2) {
+            const chunk = bills.slice(i, i + 2);
+            rows.push(chunk.map((bill, idx) => {
+                const globalIndex = (page * MANAGE_PAGE_SIZE) + i + idx + 1;
+                return Markup.button.callback(
+                    `#${globalIndex} | ${bill.totalPrice.toLocaleString()}฿`,
+                    `manage_view:${sessionId}:${bill._id}:${page}`
+                );
+            }));
+        }
+
+        const navButtons = [];
+        if (page > 0) navButtons.push(Markup.button.callback('⬅️ ก่อนหน้า', `manage_page:${sessionId}:${page - 1}`));
+        if (page < totalPages - 1) navButtons.push(Markup.button.callback('ถัดไป ➡️', `manage_page:${sessionId}:${page + 1}`));
+        if (navButtons.length > 0) rows.push(navButtons);
+        rows.push([Markup.button.callback('✖️ ปิด', 'manage_close')]);
+
+        return updateInteractiveMessage(ctx, text, Markup.inlineKeyboard(rows));
+    }
+
+    async function renderManageDetail(ctx, sessionId, billId, page = 0, notice = null) {
+        const session = getManageSession(sessionId);
+        if (!session) {
+            await ctx.answerCbQuery('ลิงก์จัดการหมดอายุแล้ว');
+            return ctx.reply('ลิงก์จัดการหมดอายุแล้วครับ ลองกดปุ่ม "จัดการรายการที่พบ" ใหม่อีกครั้ง');
+        }
+
+        const { query } = buildManageQuery(session);
+        const bill = await Bill.findOne({ ...query, _id: billId });
+        if (!bill) {
+            await ctx.answerCbQuery('ไม่พบรายการนี้แล้ว');
+            return renderManageList(ctx, sessionId, page, 'รายการนี้อาจถูกลบไปแล้ว');
+        }
+
+        const rows = [
+            [
+                Markup.button.callback('💰 แก้ไขราคา', `manage_edit:price:${bill._id}:${sessionId}:${page}`),
+                Markup.button.callback('📅 แก้ไขวันที่', `manage_edit:date:${bill._id}:${sessionId}:${page}`)
+            ],
+            [
+                Markup.button.callback('🏷️ แก้ไขหมวด', `manage_tag:${bill._id}:${sessionId}:${page}`),
+                ...(bill.imageUrl || bill.imagePath ? [Markup.button.callback('🖼️ ดูรูปบิล', `manage_photo:${bill._id}:${sessionId}:${page}`)] : [])
+            ],
+            [
+                Markup.button.callback('🗑️ ลบรายการ', `manage_delete:${bill._id}:${sessionId}:${page}`),
+                Markup.button.callback('🔙 กลับ', `manage_page:${sessionId}:${page}`)
+            ]
+        ];
+
+        return updateInteractiveMessage(ctx, buildManageDetailText(bill, notice), Markup.inlineKeyboard(rows));
+    }
+
+    async function renderManageDetailById(chatId, messageId, sessionId, billId, page = 0, notice = null) {
+        const session = getManageSession(sessionId);
+        if (!session) {
+            return bot.telegram.sendMessage(chatId, 'ลิงก์จัดการหมดอายุแล้วครับ ลองกดปุ่ม "จัดการรายการที่พบ" ใหม่อีกครั้ง');
+        }
+
+        const { query } = buildManageQuery(session);
+        const bill = await Bill.findOne({ ...query, _id: billId });
+        if (!bill) {
+            return updateInteractiveMessageById(
+                chatId,
+                messageId,
+                'รายการนี้อาจถูกลบไปแล้วครับ',
+                Markup.inlineKeyboard([[Markup.button.callback('✖️ ปิด', 'manage_close')]])
+            );
+        }
+
+        const rows = [
+            [
+                Markup.button.callback('💰 แก้ไขราคา', `manage_edit:price:${bill._id}:${sessionId}:${page}`),
+                Markup.button.callback('📅 แก้ไขวันที่', `manage_edit:date:${bill._id}:${sessionId}:${page}`)
+            ],
+            [
+                Markup.button.callback('🏷️ แก้ไขหมวด', `manage_tag:${bill._id}:${sessionId}:${page}`),
+                ...(bill.imageUrl || bill.imagePath ? [Markup.button.callback('🖼️ ดูรูปบิล', `manage_photo:${bill._id}:${sessionId}:${page}`)] : [])
+            ],
+            [
+                Markup.button.callback('🗑️ ลบรายการ', `manage_delete:${bill._id}:${sessionId}:${page}`),
+                Markup.button.callback('🔙 กลับ', `manage_page:${sessionId}:${page}`)
+            ]
+        ];
+
+        return updateInteractiveMessageById(chatId, messageId, buildManageDetailText(bill, notice), Markup.inlineKeyboard(rows));
+    }
+
+    async function handleManagedTagUpdateResult(ctx, sessionId, billId, page, newTag, mode = 'callback', messageId = null) {
+        const session = getManageSession(sessionId);
+        const normalizedTag = String(newTag || '').trim().toUpperCase();
+
+        if (session?.tag && session.tag !== normalizedTag) {
+            const notice = `อัปเดตหมวดหมู่เป็น ${normalizedTag} แล้ว และรายการนี้ย้ายออกจากตัวกรองเดิม`;
+            if (mode === 'text' && messageId) {
+                return renderManageListById(ctx.chat.id, messageId, sessionId, page, notice);
+            }
+            return renderManageList(ctx, sessionId, page, notice);
+        }
+
+        if (mode === 'text' && messageId) {
+            return renderManageDetailById(
+                ctx.chat.id,
+                messageId,
+                sessionId,
+                billId,
+                page,
+                `อัปเดตหมวดหมู่เป็น ${normalizedTag} แล้ว`
+            );
+        }
+
+        return renderManageDetail(ctx, sessionId, billId, page, `อัปเดตหมวดหมู่เป็น ${normalizedTag} แล้ว`);
+    }
+
+    async function renderManageListById(chatId, messageId, sessionId, requestedPage = 0, notice = null) {
+        const pageData = await loadManagePage(sessionId, requestedPage);
+        if (!pageData) {
+            return updateInteractiveMessageById(
+                chatId,
+                messageId,
+                'ลิงก์จัดการหมดอายุแล้วครับ ลองกดปุ่ม "จัดการรายการที่พบ" ใหม่อีกครั้ง',
+                Markup.inlineKeyboard([[Markup.button.callback('✖️ ปิด', 'manage_close')]])
+            );
+        }
+
+        const { session, bills, totalCount, totalPages, page, dateField } = pageData;
+        const text = buildManageListText(session, bills, totalCount, page, totalPages, dateField, notice);
+        const rows = bills.map((bill, index) => ([
+            Markup.button.callback(
+                `#${(page * MANAGE_PAGE_SIZE) + index + 1} ${bill.totalPrice.toLocaleString()}฿`,
+                `manage_view:${sessionId}:${bill._id}:${page}`
+            )
+        ]));
+
+        const navButtons = [];
+        if (page > 0) navButtons.push(Markup.button.callback('⬅️ ก่อนหน้า', `manage_page:${sessionId}:${page - 1}`));
+        if (page < totalPages - 1) navButtons.push(Markup.button.callback('ถัดไป ➡️', `manage_page:${sessionId}:${page + 1}`));
+        if (navButtons.length > 0) rows.push(navButtons);
+        rows.push([Markup.button.callback('✖️ ปิด', 'manage_close')]);
+
+        return updateInteractiveMessageById(chatId, messageId, text, Markup.inlineKeyboard(rows));
+    }
+
+    async function renderManageTagPicker(ctx, sessionId, billId, page = 0) {
+        const bill = await Bill.findById(billId);
+        if (!bill) {
+            await ctx.answerCbQuery('ไม่พบรายการนี้แล้ว');
+            return renderManageList(ctx, sessionId, page, 'รายการนี้อาจถูกลบไปแล้ว');
+        }
+
+        userStates[ctx.chat.id] = {
+            stage: 'editing_bill',
+            billId,
+            field: 'tag',
+            manageContext: {
+                sessionId,
+                page,
+                messageId: ctx.callbackQuery.message.message_id
+            }
+        };
+
+        const breakdown = await getCategoryBreakdown(name, new Date(0), new Date());
+        const tags = [...new Set(breakdown.map((item) => item.tag).filter(Boolean))];
+        
+        userStates[ctx.chat.id].tempTags = tags;
+
+        const rows = [];
+        // Group preset tags 2 per row
+        for (let i = 0; i < tags.length; i += 2) {
+            const chunk = tags.slice(i, i + 2);
+            rows.push(chunk.map((tag, idx) => {
+                const globalIdx = i + idx;
+                return Markup.button.callback(tag, `manage_settag:${globalIdx}`);
+            }));
+        }
+
+        rows.push([Markup.button.callback('✏️ พิมพ์หมวดเอง (พิมพ์ในแชท)', 'manage_noop')]);
+        rows.push([Markup.button.callback('🔙 กลับรายละเอียด', `manage_view:${sessionId}:${billId}:${page}`)]);
+
+        const text = `🏷️ <b>เลือกหมวดหมู่ใหม่</b>\n\nรายการเดิม: <b>${bill.tag || 'OTHER'}</b>\n\n<i>กดเลือกจากรายการด้านบน\nหรือพิมพ์ชื่อหมวดใหม่ส่งมาในแชทได้เลยครับ</i>`;
+        return updateInteractiveMessage(ctx, text, Markup.inlineKeyboard(rows));
+    }
+
+    async function sendReportFollowUp(chatId, report, filterType, title, query = {}, sortOption = null, sessionId = null) {
+        const dateField = filterType === 'createdAt' ? 'createdAt' : 'timestamp';
+        const dbQuery = {
+            botName: name,
+            confirmed: true,
+            [dateField]: { $gte: report.startDate, $lte: report.endDate },
+            ...query
+        };
+
+        const [breakdown, bills] = await Promise.all([
+            getCategoryBreakdown(name, report.startDate, report.endDate, filterType, query),
+            Bill.find(dbQuery).sort(sortOption || { [dateField]: -1 }).limit(3)
+        ]);
+
+        const chartTag = query.tag ? query.tag.toUpperCase() : null;
+        const chartData = breakdown.filter((item) => (
+            item.total > 0 && (!chartTag || item.tag === chartTag)
+        ));
+        const chartBuffer = await generateSpendChartBuffer(chartData, title);
+        let prependPhoto = null;
+        if (chartBuffer) {
+            prependPhoto = { source: { source: chartBuffer }, caption: title };
+        }
+
+        const sentIds = await sendBillProofs(bot.telegram, chatId, bills, prependPhoto);
+        if (sessionId && sentIds.length > 0) {
+            const session = manageSessions.get(sessionId);
+            if (session) session.proofMessageIds = [...(session.proofMessageIds || []), ...sentIds];
+        }
+    }
+
+    function buildSamplePresetKeyboard(tags) {
+        const buttons = tags.map((tag) => Markup.button.callback(tag, `samplepreset:${tag}`));
+        return Markup.inlineKeyboard(buttons, { columns: 2 });
+    }
+
+    function getQuickReportConfig(text) {
+        const quickReports = {
+            '📈 สรุปยอดวันนี้': { period: 'today', filterType: 'timestamp' },
+            '🗓️ ยอดเดือนนี้': { period: 'month', filterType: 'timestamp' },
+            '📅 ยอดรายปี': { period: 'year', filterType: 'timestamp' },
+            '🆕 บันทึกวันนี้': { period: 'today', filterType: 'createdAt' },
+            '🗓️ บันทึกเดือนนี้': { period: 'month', filterType: 'createdAt' },
+            '📅 บันทึกรายปี': { period: 'year', filterType: 'createdAt' }
+        };
+
+        return quickReports[text] || null;
+    }
+
+    async function promptSampleCategory(ctx) {
+        const breakdown = await getCategoryBreakdown(name, new Date(0), new Date());
+        const tags = breakdown.map((b) => b.tag).filter((t) => t !== 'OTHER');
+        const keyboard = tags.length > 0 ? buildSamplePresetKeyboard(tags) : null;
+
+        userStates[ctx.chat.id] = { stage: 'awaiting_sample_name' };
+        return ctx.reply(
+            '🧠 <b>โหมดเทรน AI</b>\n\nพิมพ์ชื่อหมวดหมู่ใหม่ก่อน เช่น <code>SCB</code> แล้วค่อยส่งรูปตัวอย่าง\nหรือแตะหมวดหมู่เดิมด้านล่างเพื่อเทรนเพิ่มได้ทันทีครับ',
+            keyboard ? { parse_mode: 'HTML', ...keyboard } : { parse_mode: 'HTML' }
+        );
+    }
+
+    // Register Commands for Autocomplete
+    bot.telegram.setMyCommands([
+        { command: 'start', description: '🏠 เริ่มต้นใช้งาน' },
+        { command: 'addsample', description: '🧠 เทรน AI เพิ่มหมวดหมู่ใหม่ (ตามด้วยชื่อ)' }
+    ]).catch(err => logger.error(`[Bot] Failed to set commands for ${name}: ${err.message}`));
 
     bot.start(async (ctx) => {
         const chatId = ctx.chat.id;
@@ -50,239 +584,746 @@ function createBot(botConfig) {
         ctx.reply(`ยินดีต้อนรับสู่ระบบจัดการบิล ${name}! 📊`, mainMenu);
     });
 
-    // Helper: Process and Save a bill without asking (for batches)
-    async function processAndSaveQuietly(ctx, photo) {
-        const fileId = photo.file_id;
-        const fileLink = await ctx.telegram.getFileLink(fileId);
-        const response = await axios.get(fileLink.href, { responseType: 'arraybuffer' });
-        const buffer = Buffer.from(response.data);
-        
-        const imageHash = crypto.createHash('md5').update(buffer).digest('hex');
-        if (await Bill.findOne({ imageHash })) return null; // Skip duplicates
-
-        const billId = new mongoose.Types.ObjectId();
-        const fileName = `${billId}.jpg`;
-        const localPath = await storage.saveLocally(buffer, name, fileName);
-        
-        let cloudinaryUrl = null;
-        try {
-            const result = await storage.uploadToCloudinary(buffer, name, billId.toString());
-            cloudinaryUrl = result ? result.secure_url : null;
-        } catch (e) {}
-
-        const ocrResult = await ocr.extractBillInfo(buffer);
-        const priceMatch = ocrResult.match(/Total Price:\s*([\d,.]+)/i);
-        const dateMatch = ocrResult.match(/Date:\s*([\d/:-]+\s*[\d:]*)/i);
-        const shopMatch = ocrResult.match(/Shop:\s*(.*)/i);
-        const itemsMatch = ocrResult.match(/Items:\s*(.*)/i);
-        const tagMatch = ocrResult.match(/Tag:\s*(.*)/i);
-
-        const price = priceMatch ? parseFloat(priceMatch[1].replace(/,/g, '')) : 0;
-        const date = dateMatch ? parseCustomDate(dateMatch[1]) : new Date();
-        const shopName = shopMatch ? shopMatch[1].trim() : 'Unknown';
-        const items = itemsMatch ? itemsMatch[1].trim() : 'N/A';
-        const tag = tagMatch ? tagMatch[1].trim().toUpperCase() : 'OTHER';
-
-        const publicUrl = cloudinaryUrl || `http://upload.eaqdragon.com:82/images/${name}/${fileName}`;
-        await new Bill({ 
-            _id: billId, botName: name, imagePath: localPath, fileName, 
-            totalPrice: price, timestamp: date, confirmed: true, imageUrl: publicUrl, 
-            imageHash, shopName, items, tag, ocrText: ocrResult
-        }).save();
-
-        return { price };
-    }
-
-    bot.on('photo', async (ctx) => {
-        const chatId = ctx.chat.id;
-        const mediaGroupId = ctx.message.media_group_id;
-
-        if (mediaGroupId) {
-            if (!mediaGroups.has(mediaGroupId)) {
-                mediaGroups.set(mediaGroupId, { 
-                    photos: [], 
-                    timer: setTimeout(async () => {
-                        const group = mediaGroups.get(mediaGroupId);
-                        mediaGroups.delete(mediaGroupId);
-                        await ctx.reply(`📦 กำลังบันทึกกลุ่มรูปภาพ (${group.photos.length} ใบ)...`);
-                        let saved = 0, total = 0;
-                        for (const p of group.photos) {
-                            const res = await processAndSaveQuietly(ctx, p);
-                            if (res) { saved++; total += res.price; }
-                        }
-                        ctx.reply(`✅ บันทึกสำเร็จ: ${saved} ใบ\n💰 ยอดรวม: ${total.toLocaleString()} บาท`, mainMenu);
-                    }, 4000) 
-                });
-            }
-            mediaGroups.get(mediaGroupId).photos.push(ctx.message.photo[ctx.message.photo.length - 1]);
-            return;
+    bot.command('addsample', async (ctx) => {
+        const tagName = ctx.message.text.split(' ')[1];
+        if (!tagName) {
+            return promptSampleCategory(ctx);
         }
+        userStates[ctx.chat.id] = { stage: 'awaiting_sample', tagName };
+        ctx.reply(`📷 กรุณาส่งรูปตัวอย่างสำหรับหมวดหมู่ <b>${tagName.toUpperCase()}</b> มาให้หน่อยครับ`, { parse_mode: 'HTML' });
+    });
 
-        // Single Photo Logic
+    bot.action(/samplepreset:(.*)/, async (ctx) => {
         try {
-            const photo = ctx.message.photo[ctx.message.photo.length - 1];
-            const fileId = photo.file_id;
-            const fileLink = await ctx.telegram.getFileLink(fileId);
-            const response = await axios.get(fileLink.href, { responseType: 'arraybuffer' });
-            const buffer = Buffer.from(response.data);
+            const tagName = ctx.match[1].toUpperCase();
+            userStates[ctx.chat.id] = { stage: 'awaiting_sample', tagName };
+            await ctx.answerCbQuery(`เลือกหมวดหมู่ ${tagName}`);
+            await ctx.reply(`📷 กรุณาส่งรูปตัวอย่างสำหรับหมวดหมู่ <b>${tagName}</b> มาให้หน่อยครับ`, { parse_mode: 'HTML' });
+        } catch (err) {
+            logger.error('[Bot] Sample Preset Error: %s', err.message);
+        }
+    });
+
+    bot.on('photo', (ctx) => {
+        const state = userStates[ctx.chat.id];
+        if (state && state.stage === 'awaiting_sample') {
+            return handleSamplePhoto(ctx, userStates);
+        }
+        handlePhoto(ctx, name, userStates, mediaGroups);
+    });
+
+    bot.action(/^train_new_tag:([a-f0-9]{24})$/i, handleTrainNewTagAction);
+
+    bot.action(/manage:(.*):(.*):(.*):(.*)/, async (ctx) => {
+        try {
+            const [_, start, end, type, tag] = ctx.match;
+            const sessionId = createManageSession({
+                startDate: start,
+                endDate: end,
+                filterType: type,
+                tag: tag || null,
+                label: 'ผลลัพธ์ที่ค้นพบ'
+            });
+            await renderManageList(ctx, sessionId, 0);
+            await ctx.answerCbQuery();
+        } catch (err) { logger.error('[Bot] Manage Error: %s', err.message); }
+    });
+
+    bot.action(/manage_manual:(.*):(.*)/, async (ctx) => {
+        try {
+            const [_, period, type] = ctx.match;
+            const report = await getReport(name, period, null, null, type);
+            const sessionId = createManageSession({
+                startDate: report.startDate,
+                endDate: report.endDate,
+                filterType: type,
+                label: `รายการช่วง ${period}`
+            });
+            await renderManageList(ctx, sessionId, 0);
+            await ctx.answerCbQuery();
+        } catch (err) { logger.error('[Bot] Manage Manual Error: %s', err.message); }
+    });
+
+    bot.action(/^manage_open:([^:]+)$/, async (ctx) => {
+        try {
+            const sessionId = ctx.match[1];
+            await renderManageList(ctx, sessionId, 0);
+            await ctx.answerCbQuery();
+        } catch (err) { logger.error('[Bot] Manage Open Error: %s', err.message); }
+    });
+
+    bot.action(/^manage_cleanup:([^:]+)$/, async (ctx) => {
+        try {
+            const sessionId = ctx.match[1];
+            const session = manageSessions.get(sessionId);
+            if (!session || !session.proofMessageIds || session.proofMessageIds.length === 0) {
+                return ctx.answerCbQuery('⚠️ ไม่มีรูปภาพให้ล้างแล้วครับ', { show_alert: true });
+            }
+
+            const idsToDelete = [...session.proofMessageIds];
+            session.proofMessageIds = []; // Clear early
+
+            for (const id of idsToDelete) {
+                await ctx.telegram.deleteMessage(ctx.chat.id, id).catch(() => {});
+            }
+
+            await ctx.answerCbQuery('🧹 ล้างรูปภาพบิลเรียบร้อยครับ');
+        } catch (err) { logger.error('[Bot] Cleanup Error: %s', err.message); }
+    });
+
+    bot.action(/^view_all_photos:([^:]+)$/, async (ctx) => {
+        try {
+            const sessionId = ctx.match[1];
+            const session = getManageSession(sessionId);
+            if (!session) return ctx.answerCbQuery('❌ เซสชั่นหมดอายุ กรุณาค้นหาใหม่', { show_alert: true });
+
+            await ctx.answerCbQuery('กำลังโหลดรูปภาพทั้งหมด...');
             
-            const imageHash = crypto.createHash('md5').update(buffer).digest('hex');
-            const existing = await Bill.findOne({ imageHash });
-            if (existing) return ctx.reply(`⚠️ บิลนี้เคยบันทึกแล้ว (${existing.totalPrice} บาท)`);
-
-            const billId = new mongoose.Types.ObjectId();
-            const fileName = `${billId}.jpg`;
-            await storage.saveLocally(buffer, name, fileName);
+            const { query: manageQuery, sortOption } = buildManageQuery(session);
+            const bills = await Bill.find(manageQuery).sort(sortOption || { timestamp: -1 }).limit(100);
             
-            let cloudinaryUrl = null;
-            try {
-                const res = await storage.uploadToCloudinary(buffer, name, billId.toString());
-                cloudinaryUrl = res ? res.secure_url : null;
-            } catch (e) {}
+            if (bills.length === 0) return ctx.reply('ไม่พบรูปภาพ');
+            
+            const sentIds = await sendBillProofs(bot.telegram, ctx.chat.id, bills, null);
+            if (sentIds.length > 0) {
+                session.proofMessageIds = [...(session.proofMessageIds || []), ...sentIds];
+            }
+        } catch (err) {
+            logger.error('[Bot] View all photos error: %s', err.message);
+            await ctx.answerCbQuery('❌ เกิดข้อผิดพลาด');
+        }
+    });
 
-            await ctx.reply('🔍 ตรวจสอบบิล...');
-            const ocrResult = await ocr.extractBillInfo(buffer);
-            const priceMatch = ocrResult.match(/Total Price:\s*([\d,.]+)/i);
-            const dateMatch = ocrResult.match(/Date:\s*([\d/:-]+\s*[\d:]*)/i);
-            const shopMatch = ocrResult.match(/Shop:\s*(.*)/i);
-            const itemsMatch = ocrResult.match(/Items:\s*(.*)/i);
-            const tagMatch = ocrResult.match(/Tag:\s*(.*)/i);
+    bot.action(/^manage_page:([^:]+):(\d+)$/, async (ctx) => {
+        try {
+            const sessionId = ctx.match[1];
+            const page = Number(ctx.match[2]);
+            await renderManageList(ctx, sessionId, page);
+            await ctx.answerCbQuery();
+        } catch (err) { logger.error('[Bot] Manage Page Error: %s', err.message); }
+    });
 
-            const price = priceMatch ? parseFloat(priceMatch[1].replace(/,/g, '')) : null;
-            const date = dateMatch ? parseCustomDate(dateMatch[1]) : null;
-            const shopName = shopMatch ? shopMatch[1].trim() : 'Unknown';
-            const items = itemsMatch ? itemsMatch[1].trim() : 'N/A';
-            const tag = tagMatch ? tagMatch[1].trim().toUpperCase() : 'OTHER';
+    bot.action(/^manage_view:([^:]+):([a-f0-9]{24}):(\d+)$/i, async (ctx) => {
+        try {
+            const sessionId = ctx.match[1];
+            const billId = ctx.match[2];
+            const page = Number(ctx.match[3]);
+            await renderManageDetail(ctx, sessionId, billId, page);
+            await ctx.answerCbQuery();
+        } catch (err) { logger.error('[Bot] Manage View Error: %s', err.message); }
+    });
 
-            userStates[chatId] = { 
-                _id: billId, botName: name, fileName, price, date, 
-                shopName, items, tag, ocrText: ocrResult,
-                cloudinaryUrl, stage: 'confirm_price', imageHash 
+    bot.action(/^manage_photo:([a-f0-9]{24}):([^:]+):(\d+)$/i, async (ctx) => {
+        try {
+            const billId = ctx.match[1];
+            const sessionId = ctx.match[2];
+            const page = Number(ctx.match[3]);
+            const bill = await Bill.findById(billId);
+
+            if (!bill || (!bill.imageUrl && !bill.imagePath)) {
+                await ctx.answerCbQuery('ไม่พบรูปบิล');
+                return;
+            }
+
+            await ctx.replyWithPhoto(bill.imageUrl || { source: bill.imagePath }, {
+                caption:
+                    `🏢 ${bill.shopName || 'ไม่ทราบร้าน'}\n` +
+                    `💰 ${bill.totalPrice.toLocaleString()} บาท\n` +
+                    `📅 ${formatManageDate(bill.timestamp)}`
+            });
+            await renderManageDetail(ctx, sessionId, billId, page);
+            await ctx.answerCbQuery();
+        } catch (err) { logger.error('[Bot] Manage Photo Error: %s', err.message); }
+    });
+
+    bot.action(/^manage_edit:(price|date):([a-f0-9]{24}):([^:]+):(\d+)$/i, async (ctx) => {
+        try {
+            const field = ctx.match[1];
+            const billId = ctx.match[2];
+            const sessionId = ctx.match[3];
+            const page = Number(ctx.match[4]);
+
+            userStates[ctx.chat.id] = {
+                stage: 'editing_bill',
+                billId,
+                field,
+                manageContext: {
+                    sessionId,
+                    page,
+                    messageId: ctx.callbackQuery.message.message_id
+                }
             };
 
-            if (price) {
-                const tagDisplay = tag !== 'OTHER' ? `🏷️ ประเภท: ${tag}\n` : '';
-                await ctx.reply(`${tagDisplay}🏢 ร้าน: ${shopName}\n🛒 รายการ: ${items}\n💰 ยอดเงิน: ${price.toLocaleString()} บาท\nถูกต้องหรือไม่?`, 
-                    Markup.keyboard([['✅ ใช่', '❌ ไม่ใช่'], ['🗑️ ยกเลิก']]).oneTime().resize());
-            } else {
-                await ctx.reply('💰 ไม่พบยอดเงิน กรุณากรอกยอดเงิน:', Markup.keyboard([['🗑️ ยกเลิก']]).resize());
+            const prompt = field === 'price'
+                ? '📝 <b>พิมพ์ราคาใหม่ (บาท)</b> ส่งมาได้เลยครับ:'
+                : `📝 <b>พิมพ์วันที่ใหม่</b> เช่น <code>${DATE_INPUT_EXAMPLE}</code>`;
+
+            await updateInteractiveMessage(ctx, prompt, Markup.inlineKeyboard([
+                [Markup.button.callback('🔙 กลับรายละเอียด', `manage_view:${sessionId}:${billId}:${page}`)]
+            ]));
+            await ctx.answerCbQuery();
+        } catch (err) { logger.error('[Bot] Manage Edit Error: %s', err.message); }
+    });
+
+    bot.action(/^manage_tag:([a-f0-9]{24}):([^:]+):(\d+)$/i, async (ctx) => {
+        try {
+            const billId = ctx.match[1];
+            const sessionId = ctx.match[2];
+            const page = Number(ctx.match[3]);
+            await renderManageTagPicker(ctx, sessionId, billId, page);
+            await ctx.answerCbQuery();
+        } catch (err) { logger.error('[Bot] Manage Tag Picker Error: %s', err.message); }
+    });
+
+    bot.action(/^manage_settag:(\d+)$/i, async (ctx) => {
+        try {
+            const index = Number(ctx.match[1]);
+            const state = userStates[ctx.chat.id];
+            
+            if (!state || !state.tempTags || !state.manageContext) {
+                await ctx.answerCbQuery('เซสชั่นหมดอายุ กรุณาเปิดเมนูจัดการใหม่ครับ');
+                return;
             }
-        } catch (error) {
-            ctx.reply('❌ เกิดข้อผิดพลาด');
-        }
+
+            const newTag = state.tempTags[index];
+            const { billId, manageContext: { sessionId, page } } = state;
+
+            const bill = await Bill.findById(billId).select('shopName tag').lean();
+            await Bill.findByIdAndUpdate(billId, { tag: newTag.toUpperCase() });
+            // Remember this correction so OCR auto-applies it next time
+            if (bill?.shopName) {
+                await saveCorrection({ botName: name, shopName: bill.shopName, field: 'tag', correctedValue: newTag, originalValue: bill.tag || '' });
+            }
+            delete userStates[ctx.chat.id];
+            await handleManagedTagUpdateResult(ctx, sessionId, billId, page, newTag, 'callback');
+            await ctx.answerCbQuery('อัปเดตหมวดหมู่แล้ว');
+        } catch (err) { logger.error('[Bot] Manage Set Tag Error: %s', err.message); }
+    });
+
+    bot.action(/^manage_delete:([a-f0-9]{24}):([^:]+):(\d+)$/i, async (ctx) => {
+        try {
+            const billId = ctx.match[1];
+            const sessionId = ctx.match[2];
+            const page = Number(ctx.match[3]);
+
+            await deleteBillRecordAndAssets(billId);
+            await renderManageList(ctx, sessionId, page, 'ลบรายการเรียบร้อยแล้ว');
+            await ctx.answerCbQuery('ลบสำเร็จ');
+        } catch (err) { logger.error('[Bot] Manage Delete Error: %s', err.message); }
+    });
+
+    bot.action('manage_close', async (ctx) => {
+        await ctx.deleteMessage().catch(() => {});
+        await ctx.answerCbQuery();
+    });
+
+    bot.action('manage_noop', async (ctx) => {
+        await ctx.answerCbQuery();
     });
 
     bot.on('text', async (ctx) => {
-        const chatId = ctx.chat.id;
-        const text = ctx.message.text;
-        const state = userStates[chatId];
+        let loadingMsg = null;
+        try {
+            const chatId = ctx.chat.id;
+            const text = ctx.message.text;
+            const state = userStates[chatId];
 
-        if (text === '📊 ดูตามวันที่ในใบเสร็จ') return ctx.reply('📂 เลือกช่วงเวลา:', billMenu);
-        if (text === '📝 ดูตามวันที่บันทึก') return ctx.reply('📂 เลือกช่วงเวลา:', recordMenu);
-        if (text === '🔙 กลับเมนูหลัก') return ctx.reply('🏠 เมนูหลัก:', mainMenu);
+            if (text === '📊 ดูตามวันที่ในใบเสร็จ') { delete userStates[chatId]; return ctx.reply('📂 เลือกช่วงเวลา:', billMenu); }
+            if (text === '📝 ดูตามวันที่บันทึก') { delete userStates[chatId]; return ctx.reply('📂 เลือกช่วงเวลา:', recordMenu); }
+            if (text === '🔙 กลับเมนูหลัก') { delete userStates[chatId]; return ctx.reply('🏠 เมนูหลัก:', mainMenu); }
 
-        const isReport = text.includes('สรุปยอด') || text.includes('บันทึก');
-        if (isReport) {
-            const filterType = text.includes('บันทึก') ? 'createdAt' : 'timestamp';
-            const period = text.includes('เดือนนี้') ? 'month' : (text.includes('รายปี') ? 'year' : 'today');
-            const report = await getReport(name, period, null, null, filterType);
-            
-            const exportBtn = Markup.inlineKeyboard([[Markup.button.callback('📥 โหลด Excel ชุดนี้', `export:${period}:${filterType}`)]]);
-            await ctx.reply(`📊 รายงาน (${text}):\n💰 รวม: ${report.total.toLocaleString()} บาท (${report.count} รายการ)`, exportBtn);
-
-            const dateField = filterType === 'createdAt' ? 'createdAt' : 'timestamp';
-            const bills = await Bill.find({ botName: name, confirmed: true, [dateField]: { $gte: report.startDate, $lte: report.endDate } }).sort({ [dateField]: -1 }).limit(50);
-            await sendBillProofs(ctx.telegram, chatId, bills);
-            return;
-        }
-
-        if (text === '📥 ดาวน์โหลด Excel ทั้งหมด') {
-            const bills = await Bill.find({ botName: name, confirmed: true }).sort({ timestamp: -1 });
-            await sendExcel(ctx, bills, `all_bills_${name}`);
-            return;
-        }
-
-        if (state) {
-            if (text === '🗑️ ยกเลิก') { delete userStates[chatId]; return ctx.reply('ยกเลิกแล้ว', mainMenu); }
-            if (state.stage === 'confirm_price') {
-                if (text === '✅ ใช่') await askDate(ctx, state);
-                else {
-                    const p = parseFloat(text.replace(/,/g, ''));
-                    if (isNaN(p)) return ctx.reply('กรุณากรอกตัวเลข');
-                    state.price = p; await askDate(ctx, state);
-                }
-            } else if (state.stage === 'confirm_date') {
-                if (text === '✅ ใช่') { await finalizeBill(ctx, state); }
-                else {
-                    const d = parseCustomDate(text);
-                    if (!d) return ctx.reply('รูปแบบผิด (08/05/2026 14:30)');
-                    state.date = d; await finalizeBill(ctx, state);
-                }
+            if (['🗑️ ยกเลิก', 'cancel', '/cancel', 'exit', 'reset', 'ล้างสถานะ', 'ยกเลิก'].includes(text.toLowerCase())) {
+                delete userStates[chatId];
+                return ctx.reply('⚠️ ล้างสถานะการทำงานเดิมแล้วครับ คุณสามารถพิมพ์คำสั่งใหม่ได้เลย', mainMenu);
             }
-            return;
+            if (text === '🧠 เทรน AI') {
+                return promptSampleCategory(ctx);
+            }
+
+            const quickReport = getQuickReportConfig(text);
+            if (quickReport) {
+                const { filterType, period } = quickReport;
+                const report = await getReport(name, period, null, null, filterType);
+                const manageSessionId = createManageSession({
+                    startDate: report.startDate,
+                    endDate: report.endDate,
+                    filterType,
+                    label: text
+                });
+                
+                const msg = `<b>📊 สรุปรายงาน: ${text}</b>\n` +
+                            `<code>————————————————————————</code>\n` +
+                            `💰 <b>ยอดรวม:</b> <code>${report.total.toLocaleString()}</code> บาท\n` +
+                            `📄 <b>จำนวน:</b> <code>${report.count}</code> รายการ\n` +
+                            `<code>————————————————————————</code>`;
+                
+                const exportBtn = Markup.inlineKeyboard([
+                    [Markup.button.callback('📥 ดาวน์โหลด Excel ชุดนี้', `export:${period}:${filterType}`)],
+                    [Markup.button.callback('⚙️ จัดการรายการที่พบ', `manage_open:${manageSessionId}`)],
+                    [Markup.button.callback('📸 ดูรูปบิลทั้งหมด', `view_all_photos:${manageSessionId}`)],
+                    [Markup.button.callback('🧹 ล้างรูปภาพบิล', `manage_cleanup:${manageSessionId}`)]
+                ]);
+                await ctx.reply(msg, { parse_mode: 'HTML', ...exportBtn });
+
+                runInBackground(async () => {
+                    await sendReportFollowUp(chatId, report, filterType, `Spending: ${text}`, {}, null, manageSessionId);
+                }, 'Deferred report follow-up failed');
+                return;
+            }
+
+            if (text === '📥 ดาวน์โหลด Excel ทั้งหมด') {
+                const bills = await Bill.find({ botName: name, confirmed: true }).sort({ timestamp: -1 });
+                await sendExcel(ctx, bills, `all_bills_${name}`);
+                return;
+            }
+
+            if (state) {
+                // If it's an explicit command, auto-cancel the current state
+                if (text.startsWith('/')) {
+                    delete userStates[chatId];
+                } else {
+                    if (state.stage === 'awaiting_sample_name') {
+                        if (text === '🗑️ ยกเลิก') {
+                            delete userStates[chatId];
+                            return ctx.reply('ยกเลิกแล้ว', mainMenu);
+                        }
+
+                        const tagName = text.trim().toUpperCase();
+                        if (!tagName) return ctx.reply('กรุณาพิมพ์ชื่อหมวดหมู่ก่อนครับ');
+
+                        userStates[chatId] = { stage: 'awaiting_sample', tagName };
+                        return ctx.reply(`📷 กรุณาส่งรูปตัวอย่างสำหรับหมวดหมู่ <b>${tagName}</b> มาให้หน่อยครับ`, { parse_mode: 'HTML' });
+                    }
+
+                    if (state.stage === 'editing_bill') {
+                        const { billId, field, manageContext } = state;
+                        let update = {};
+                        if (field === 'price') {
+                            const p = parseFloat(text.replace(/,/g, ''));
+                            if (isNaN(p)) return ctx.reply('กรุณากรอกตัวเลข');
+                            update = { totalPrice: p };
+                        } else if (field === 'date') {
+                            const d = parseDate(text);
+                            if (!d) return ctx.reply(`รูปแบบผิด (${DATE_INPUT_EXAMPLE})`);
+                            update = { timestamp: d };
+                        } else if (field === 'tag') {
+                            const rawTag = String(text || '').trim();
+                            update = { tag: /^[\x00-\x7F]+$/.test(rawTag) ? rawTag.toUpperCase() : rawTag };
+                        }
+
+                        const billBeforeUpdate = field === 'tag'
+                            ? await Bill.findById(billId).select('shopName tag').lean()
+                            : null;
+                        await Bill.findByIdAndUpdate(billId, update);
+                        // Remember tag corrections for this shop
+                        if (field === 'tag' && billBeforeUpdate?.shopName) {
+                            await saveCorrection({ botName: name, shopName: billBeforeUpdate.shopName, field: 'tag', correctedValue: update.tag, originalValue: billBeforeUpdate.tag || '' });
+                        }
+                        delete userStates[chatId];
+
+                        if (manageContext) {
+                            await ctx.deleteMessage().catch(() => {});
+                            if (field === 'tag') {
+                                await handleManagedTagUpdateResult(
+                                    ctx,
+                                    manageContext.sessionId,
+                                    billId,
+                                    manageContext.page,
+                                    update.tag,
+                                    'text',
+                                    manageContext.messageId
+                                );
+                            } else {
+                                await renderManageDetailById(
+                                    ctx.chat.id,
+                                    manageContext.messageId,
+                                    manageContext.sessionId,
+                                    billId,
+                                    manageContext.page,
+                                    `แก้ไข ${field} เรียบร้อยแล้ว`
+                                );
+                            }
+                            return;
+                        }
+
+                        return ctx.reply(`✅ แก้ไข <b>${field}</b> เรียบร้อยแล้ว!`, { parse_mode: 'HTML', ...mainMenu });
+                    }
+
+                if (text === '🗑️ ยกเลิก') { delete userStates[chatId]; return ctx.reply('ยกเลิกแล้ว', mainMenu); }
+                if (state.stage === 'confirm_category') {
+                    const rawChosen = String(text || '').trim();
+                    // Preserve Thai names, uppercase ASCII-only tags
+                    const chosenTag = /^[\x00-\x7F]+$/.test(rawChosen) ? rawChosen.toUpperCase() : rawChosen;
+                    const allowedTags = new Set([
+                        ...(Array.isArray(state.categoryOptions) ? state.categoryOptions : []),
+                        state.suggestedCategoryText
+                    ].map((tag) => {
+                        const t = String(tag || '').trim();
+                        return /^[\x00-\x7F]+$/.test(t) ? t.toUpperCase() : t;
+                    }).filter(Boolean));
+
+                    if (text === '✏️ พิมพ์หมวดเอง' || text === '❌ ไม่ใช่') {
+                        await askManualCategory(ctx, state);
+                    } else if (allowedTags.has(chosenTag)) {
+                        state.tag = chosenTag;
+                        if (state.ocrReview?.fields.includes('price')) {
+                            state.stage = 'confirm_price';
+                            await ctx.reply(
+                                `💰 AI แนะนำยอดเงิน: ${Number(state.price || 0).toLocaleString()} บาท\nเลือกค่าที่ต้องการใช้ได้เลยครับ`,
+                                Markup.keyboard([
+                                    [state.suggestedPriceText || String(state.price || 0), '✏️ กรอกยอดเอง'],
+                                    ['🗑️ ยกเลิก']
+                                ]).oneTime().resize()
+                            );
+                        } else if (state.ocrReview?.fields.includes('date') || state.forceDateInput) {
+                            await askDate(ctx, state);
+                        } else {
+                            await finalizeBill(ctx, state, userStates, mainMenu);
+                        }
+                    } else {
+                        state.tag = chosenTag;
+                        if (state.ocrReview?.fields.includes('price')) {
+                            state.stage = 'confirm_price';
+                            await ctx.reply(
+                                `💰 AI แนะนำยอดเงิน: ${Number(state.price || 0).toLocaleString()} บาท\nเลือกค่าที่ต้องการใช้ได้เลยครับ`,
+                                Markup.keyboard([
+                                    [state.suggestedPriceText || String(state.price || 0), '✏️ กรอกยอดเอง'],
+                                    ['🗑️ ยกเลิก']
+                                ]).oneTime().resize()
+                            );
+                        } else if (state.ocrReview?.fields.includes('date') || state.forceDateInput) {
+                            await askDate(ctx, state);
+                        } else {
+                            await finalizeBill(ctx, state, userStates, mainMenu);
+                        }
+                    }
+                } else if (state.stage === 'manual_category') {
+                    const rawChosen = String(text || '').trim();
+                    const chosenTag = /^[\x00-\x7F]+$/.test(rawChosen) ? rawChosen.toUpperCase() : rawChosen;
+                    if (!chosenTag) return ctx.reply('กรุณาพิมพ์ชื่อหมวดหมู่ก่อนครับ');
+                    state.tag = chosenTag;
+                    if (state.ocrReview?.fields.includes('price')) {
+                        await ctx.reply(
+                            `💰 AI แนะนำยอดเงิน: ${Number(state.price || 0).toLocaleString()} บาท\nเลือกค่าที่ต้องการใช้ได้เลยครับ`,
+                            Markup.keyboard([
+                                [state.suggestedPriceText || String(state.price || 0), '✏️ กรอกยอดเอง'],
+                                ['🗑️ ยกเลิก']
+                            ]).oneTime().resize()
+                        );
+                        state.stage = 'confirm_price';
+                    } else if (state.ocrReview?.fields.includes('date') || state.forceDateInput) {
+                        await askDate(ctx, state);
+                    } else {
+                        await finalizeBill(ctx, state, userStates, mainMenu);
+                    }
+                } else if (state.stage === 'confirm_price') {
+                    if (text === state.suggestedPriceText || text === '✅ ใช่') {
+                        if (state.ocrReview?.fields.includes('date') || state.forceDateInput) await askDate(ctx, state);
+                        else await finalizeBill(ctx, state, userStates, mainMenu);
+                    } else if (text === '✏️ กรอกยอดเอง' || text === '❌ ไม่ใช่') {
+                        await askManualPrice(ctx, state);
+                    } else {
+                        const p = parsePriceInput(text);
+                        if (isNaN(p)) return ctx.reply('กรุณากรอกตัวเลข');
+                        state.price = p;
+                        if (state.ocrReview?.fields.includes('date') || state.forceDateInput) await askDate(ctx, state);
+                        else await finalizeBill(ctx, state, userStates, mainMenu);
+                    }
+                } else if (state.stage === 'manual_price') {
+                    const p = parsePriceInput(text);
+                    if (isNaN(p)) return ctx.reply('กรุณากรอกตัวเลข');
+                    state.price = p;
+                    if (state.ocrReview?.fields.includes('date') || state.forceDateInput) await askDate(ctx, state);
+                    else await finalizeBill(ctx, state, userStates, mainMenu);
+                } else if (state.stage === 'confirm_date') {
+                    if (state.forceDateInput) {
+                        const d = parseDate(text);
+                        if (!d) return ctx.reply(`รูปแบบผิด (${DATE_INPUT_EXAMPLE})`);
+                        state.date = d;
+                        state.forceDateInput = false;
+                        await finalizeBill(ctx, state, userStates, mainMenu);
+                    } else if (text === state.suggestedDateText || text === '✅ ใช่') {
+                        await finalizeBill(ctx, state, userStates, mainMenu);
+                    } else if (text === '✏️ กรอกวันที่เอง' || text === '❌ ไม่ใช่') {
+                        state.stage = 'manual_date';
+                        return ctx.reply(`📅 กรุณาพิมพ์วันที่ใหม่ เช่น ${DATE_INPUT_EXAMPLE}`);
+                    } else {
+                        const d = parseDate(text);
+                        if (!d) return ctx.reply(`รูปแบบผิด (${DATE_INPUT_EXAMPLE})`);
+                        state.date = d;
+                        state.forceDateInput = false;
+                        await finalizeBill(ctx, state, userStates, mainMenu);
+                    }
+                } else if (state.stage === 'manual_date') {
+                    const d = parseDate(text);
+                    if (!d) return ctx.reply(`รูปแบบผิด (${DATE_INPUT_EXAMPLE})`);
+                    state.date = d;
+                    state.forceDateInput = false;
+                    await finalizeBill(ctx, state, userStates, mainMenu);
+                }
+                return;
+            }
         }
 
-        const aiIntent = await parseUserIntent(text);
-        if (aiIntent && aiIntent.intent !== 'unknown') {
-            const filterType = aiIntent.filter_type || 'timestamp';
-            const report = await getReport(name, aiIntent.intent.replace('report_', ''), aiIntent.date, aiIntent.hours, filterType);
-            await ctx.reply(`🤖 AI: ${aiIntent.summary}\n💰 รวม: ${report.total.toLocaleString()} บาท`);
-            const dateField = filterType === 'createdAt' ? 'createdAt' : 'timestamp';
-            const bills = await Bill.find({ botName: name, confirmed: true, [dateField]: { $gte: report.startDate, $lte: report.endDate } }).sort({ [dateField]: -1 }).limit(50);
-            await sendBillProofs(ctx.telegram, chatId, bills);
+            if (!looksLikeFinancialQuery(text)) {
+                return ctx.reply('พิมพ์คำสั่งสรุปยอด เช่น "ยอดวันนี้", "สรุปเดือนนี้" หรือกดเมนูด้านล่างได้เลยครับ', mainMenu);
+            }
+
+            loadingMsg = await ctx.reply('⏳ <i>กำลังวิเคราะห์และรวบรวมข้อมูล...</i>', { parse_mode: 'HTML' });
+            ctx.sendChatAction('typing').catch(() => {});
+
+            const aiIntent = await parseUserIntent(text, { botName: name });
+            if (aiIntent && aiIntent.startDate && aiIntent.endDate) {
+                let extraQuery = {};
+                let resolvedTargetLabel = '';
+
+                if (!aiIntent.tag && aiIntent.search_term) {
+                    if (aiIntent.resolved_entity_type === 'tag' && aiIntent.resolved_entity_value) {
+                        aiIntent.tag = aiIntent.resolved_entity_value.toUpperCase();
+                    } else if (aiIntent.resolved_entity_type === 'shop' && aiIntent.resolved_entity_value) {
+                        extraQuery.shopName = new RegExp(`^${escapeRegex(aiIntent.resolved_entity_value)}$`, 'i');
+                        resolvedTargetLabel = aiIntent.resolved_entity_value;
+                    } else {
+                        // Auto-pick best near-match instead of asking user to clarify
+                        const aiTopSuggestion = Array.isArray(aiIntent.suggestions) && aiIntent.suggestions.length > 0
+                            ? aiIntent.suggestions[0]
+                            : null;
+
+                        // Also run local fuzzy matcher as backup
+                        const localResolved = await resolveEntityRequest(aiIntent.search_term);
+                        const localTop = localResolved.suggestions?.[0] || null;
+
+                        // Pick winner: prefer AI top if it exists, otherwise use local fuzzy top
+                        const winner = aiTopSuggestion || (localTop ? { type: localTop.type, value: localTop.value } : null);
+
+                        if (winner) {
+                            // Apply the best match automatically
+                            if (winner.type === 'tag') {
+                                aiIntent.tag = winner.value.toUpperCase();
+                                aiIntent.fuzzyMatchNote = `🔍 ใกล้เคียงกับหมวด: <b>${winner.value}</b>`;
+                            } else if (winner.type === 'shop') {
+                                extraQuery.shopName = new RegExp(`^${escapeRegex(winner.value)}$`, 'i');
+                                resolvedTargetLabel = winner.value;
+                                aiIntent.fuzzyMatchNote = `🔍 ใกล้เคียงกับร้าน: <b>${winner.value}</b>`;
+                            }
+                        } else {
+                            // Truly no match at all - but don't hardcode a failure message.
+                            // Just clear the search term and let the AI Analyst look at the broader data.
+                            aiIntent.search_term = null;
+                        }
+                    }
+                }
+
+                if (aiIntent.min_price !== null || aiIntent.max_price !== null) {
+                    extraQuery.totalPrice = {};
+                    if (aiIntent.min_price !== null) extraQuery.totalPrice.$gte = aiIntent.min_price;
+                    if (aiIntent.max_price !== null) extraQuery.totalPrice.$lte = aiIntent.max_price;
+                }
+                const sortOption = aiIntent.sort_by_price ? { totalPrice: aiIntent.sort_by_price === 'desc' ? -1 : 1 } : null;
+                // For sort queries (แพงที่สุด/ถูกที่สุด), limit manage results to top N
+                const isSortQuery = Boolean(sortOption);
+                const manageLimit = isSortQuery ? 5 : null;
+
+                const filterType = aiIntent.filter_type || 'timestamp';
+                const report = await getReport(name, null, aiIntent.startDate, aiIntent.endDate, filterType, aiIntent.tag, extraQuery);
+                const manageSessionId = createManageSession({
+                    startDate: report.startDate,
+                    endDate: report.endDate,
+                    filterType,
+                    tag: aiIntent.tag || null,
+                    shopName: resolvedTargetLabel || null,
+                    label: aiIntent.summary,
+                    extraQuery,
+                    sortOption,
+                    limit: manageLimit
+                });
+
+                let msg = '';
+
+                if (isSortQuery) {
+                    // === FAST PATH: Sort queries answered from data directly (no extra AI call) ===
+                    const dateField = filterType === 'createdAt' ? 'createdAt' : 'timestamp';
+                    const topBills = await Bill.find({
+                        botName: name, confirmed: true,
+                        [dateField]: { $gte: report.startDate, $lte: report.endDate },
+                        ...(aiIntent.tag ? { tag: aiIntent.tag.toUpperCase() } : {}),
+                        ...extraQuery
+                    }).sort(sortOption).limit(5);
+
+                    if (topBills.length > 0) {
+                        const isDesc = aiIntent.sort_by_price === 'desc';
+                        const header = isDesc ? '💸 บิลที่แพงที่สุด' : '💰 บิลที่ถูกที่สุด';
+                        const lines = topBills.map((b, i) => {
+                            const shop = b.shopName || 'ไม่ระบุ';
+                            const tag = b.tag || '-';
+                            const date = b.timestamp ? new Date(b.timestamp).toLocaleDateString('th-TH') : '-';
+                            return `${i + 1}. 🏢 ${shop} | 🏷️ ${tag} | 💰 <b>${Number(b.totalPrice || 0).toLocaleString()}</b> บาท | 📅 ${date}`;
+                        });
+                        msg = `<b>🤖 ${header}</b>\n` +
+                              `<code>————————————————————————</code>\n` +
+                              `${lines.join('\n')}\n` +
+                              `<code>————————————————————————</code>\n` +
+                              `📄 <b>ทั้งหมด:</b> ${report.count} รายการ | 💰 <b>ยอดรวม:</b> ${report.total.toLocaleString()} บาท`;
+                    } else {
+                        msg = '🤔 ไม่พบบิลในช่วงเวลาที่ระบุครับ';
+                    }
+                } else if (aiIntent.query_type === 'view' || aiIntent.query_type !== 'summary') {
+                    // === FAST PATH: View/lookup queries - show data summary without AI analysis ===
+                    let tagMsg = aiIntent.tag ? ` (หมวดหมู่: ${aiIntent.tag})` : '';
+                    if (resolvedTargetLabel) tagMsg += ` (ร้าน: ${resolvedTargetLabel})`;
+                    const fuzzyLine = aiIntent.fuzzyMatchNote ? `${aiIntent.fuzzyMatchNote}\n` : '';
+                    msg = `<b>🤖 AI Summary</b>${tagMsg}\n` +
+                                `<code>————————————————————————</code>\n` +
+                                `${fuzzyLine}` +
+                                `💬 ${aiIntent.summary}\n` +
+                                `💰 <b>ยอดรวม:</b> <code>${report.total.toLocaleString()}</code> บาท\n` +
+                                `📄 <b>จำนวน:</b> <code>${report.count}</code> รายการ\n` +
+                                `<code>————————————————————————</code>`;
+                } else {
+                    // === FULL AI PATH: Only "summary" queries get AI analysis ===
+                    const { query: manageQuery, sortOption: manageSortOption } = buildManageQuery(getManageSession(manageSessionId));
+                    const [breakdown, rawBills] = await Promise.all([
+                        getCategoryBreakdown(name, report.startDate, report.endDate, filterType, extraQuery),
+                        Bill.find(manageQuery).sort(manageSortOption || { timestamp: -1 }).limit(100)
+                    ]);
+
+                    const aiInsight = await generateFinancialInsights(text, rawBills, breakdown, report.count, report.total);
+                    
+                    if (aiInsight) {
+                        msg = `<b>🤖 นักบัญชี AI ของคุณ</b>\n` +
+                              `<code>————————————————————————</code>\n` +
+                              `${aiInsight}\n` +
+                              `<code>————————————————————————</code>`;
+                    } else {
+                        let tagMsg = aiIntent.tag ? ` (หมวดหมู่: ${aiIntent.tag})` : '';
+                        if (resolvedTargetLabel) tagMsg += `${tagMsg ? ' ' : ' '} (ร้าน: ${resolvedTargetLabel})`;
+                        const fuzzyLine = aiIntent.fuzzyMatchNote ? `${aiIntent.fuzzyMatchNote}\n` : '';
+                        msg = `<b>🤖 AI Summary</b>${tagMsg}\n` +
+                                    `<code>————————————————————————</code>\n` +
+                                    `${fuzzyLine}` +
+                                    `💬 ${aiIntent.summary}\n` +
+                                    `💰 <b>ยอดรวม:</b> <code>${report.total.toLocaleString()}</code> บาท\n` +
+                                    `📄 <b>จำนวน:</b> <code>${report.count}</code> รายการ\n` +
+                                    `<code>————————————————————————</code>`;
+                    }
+                }
+                
+                const manageBtn = Markup.inlineKeyboard([
+                    [Markup.button.callback('⚙️ จัดการรายการที่พบ', `manage_open:${manageSessionId}`)],
+                    [Markup.button.callback('📸 ดูรูปบิลทั้งหมด', `view_all_photos:${manageSessionId}`)],
+                    [Markup.button.callback('🧹 ล้างรูปภาพบิล', `manage_cleanup:${manageSessionId}`)]
+                ]);
+                
+                await ctx.telegram.editMessageText(
+                    chatId,
+                    loadingMsg.message_id,
+                    undefined,
+                    msg,
+                    { parse_mode: 'HTML', reply_markup: manageBtn.reply_markup }
+                );
+
+                runInBackground(async () => {
+                    const followUpQuery = aiIntent.tag ? { tag: aiIntent.tag.toUpperCase(), ...extraQuery } : { ...extraQuery };
+                    await sendReportFollowUp(chatId, report, filterType, `Summary: ${aiIntent.summary}`, followUpQuery, sortOption, manageSessionId);
+                }, 'Deferred AI follow-up failed');
+            } else {
+                await ctx.telegram.deleteMessage(chatId, loadingMsg.message_id).catch(() => {});
+            }
+        } catch (error) {
+            logger.error('[Bot] Text handler error: %s', error.stack);
+            try {
+                if (loadingMsg) {
+                    await ctx.telegram.editMessageText(ctx.chat.id, loadingMsg.message_id, undefined, `❌ เกิดข้อผิดพลาด: ${error.message}`);
+                } else {
+                    await ctx.reply(`❌ เกิดข้อผิดพลาด: ${error.message}`);
+                }
+            } catch (e) {
+                await ctx.reply(`❌ เกิดข้อผิดพลาด: ${error.message}`);
+            }
         }
     });
 
-    async function askDate(ctx, state) {
-        state.stage = 'confirm_date';
-        if (state.date) {
-            await ctx.reply(`📅 วันที่: ${state.date.toLocaleString('th-TH')}\nถูกต้องไหม?`, 
-                Markup.keyboard([['✅ ใช่', '❌ ไม่ใช่'], ['🗑️ ยกเลิก']]).oneTime().resize());
-        } else {
-            await ctx.reply(`📅 กรอกวันที่ (08/05/2026 14:30):`, Markup.keyboard([['🗑️ ยกเลิก']]).resize());
-        }
-    }
+    bot.action(/delete:(.*)/, async (ctx) => {
+        try {
+            await deleteBillRecordAndAssets(ctx.match[1]);
+            await ctx.editMessageCaption('🗑️ <b>ลบรายการนี้เรียบร้อยแล้ว</b>', { parse_mode: 'HTML', reply_markup: null });
+            await ctx.answerCbQuery('ลบสำเร็จ');
+        } catch (err) { logger.error('[Bot] Delete Error: %s', err.message); }
+    });
 
-    async function finalizeBill(ctx, state) {
-        const url = state.cloudinaryUrl || `http://upload.eaqdragon.com:82/images/${name}/${state.fileName}`;
-        await new Bill({ ...state, totalPrice: state.price, timestamp: state.date || new Date(), confirmed: true, imageUrl: url }).save();
-        delete userStates[ctx.chat.id];
-        await ctx.reply(`✅ บันทึกแล้ว! ยอด ${state.price.toLocaleString()} บาท`, mainMenu);
-    }
+    bot.action(/edit:(.*)/, async (ctx) => {
+        try {
+            const id = ctx.match[1];
+            const keyboard = Markup.inlineKeyboard([
+                [Markup.button.callback('💰 แก้ไขราคา', `edit_field:price:${id}`), Markup.button.callback('📅 แก้ไขวันที่', `edit_field:date:${id}`)],
+                [Markup.button.callback('🏷️ แก้ไขหมวดหมู่', `edit_field:tag:${id}`)],
+                [Markup.button.callback('🔙 ยกเลิก', `manage_cancel`)]
+            ]);
+            await ctx.editMessageCaption('🔧 <b>โหมดแก้ไข:</b> เลือกข้อมูลที่ต้องการเปลี่ยนด้านล่างครับ', { parse_mode: 'HTML', ...keyboard });
+            await ctx.answerCbQuery();
+        } catch (err) { logger.error('[Bot] Edit Action Error: %s', err.message); }
+    });
 
-    async function sendExcel(ctx, bills, fileName) {
-        if (bills.length === 0) return ctx.reply('ไม่มีข้อมูล');
-        const workbook = new ExcelJS.Workbook();
-        const worksheet = workbook.addWorksheet('Bills');
-        worksheet.columns = [
-            { header: 'วันที่ (ในบิล)', key: 'date', width: 20 },
-            { header: 'วันที่บันทึก', key: 'created', width: 20 },
-            { header: 'หมวดหมู่/Tag', key: 'tag', width: 15 },
-            { header: 'ร้านค้า', key: 'shop', width: 25 },
-            { header: 'รายการ', key: 'items', width: 40 },
-            { header: 'ยอดเงิน (บาท)', key: 'price', width: 15 },
-            { header: 'ลิงก์รูปภาพ', key: 'url', width: 50 }
-        ];
-        bills.forEach(b => worksheet.addRow({ 
-            date: b.timestamp.toLocaleString('th-TH'), 
-            created: b.createdAt ? b.createdAt.toLocaleString('th-TH') : '',
-            tag: b.tag || 'OTHER',
-            shop: b.shopName || 'Unknown',
-            items: b.items || 'N/A',
-            price: b.totalPrice, 
-            url: b.imageUrl || 'N/A' 
-        }));
-        const buffer = await workbook.xlsx.writeBuffer();
-        await ctx.replyWithDocument({ source: buffer, filename: `${fileName}.xlsx` });
-    }
+    bot.action(/edit_field:(.*):(.*)/, async (ctx) => {
+        try {
+            const field = ctx.match[1];
+            const id = ctx.match[2];
+            userStates[ctx.chat.id] = { stage: 'editing_bill', billId: id, field, messageId: ctx.callbackQuery.message.message_id };
+            
+            if (field === 'tag') {
+                const breakdown = await getCategoryBreakdown(name, new Date(0), new Date());
+                const tags = breakdown.map(b => b.tag).filter(Boolean).slice(0, 10);
+                userStates[ctx.chat.id].tagsOptions = tags;
+                const buttons = tags.map((t, i) => Markup.button.callback(t, `set_tag:${i}`));
+                const keyboard = Markup.inlineKeyboard(buttons, { columns: 2 });
+                await ctx.editMessageCaption('🏷️ <b>เลือกหมวดหมู่ใหม่:</b> หรือพิมพ์ชื่อใหม่ส่งมาได้เลยครับ', { parse_mode: 'HTML', ...keyboard });
+            } else {
+                const fieldName = field === 'price' ? 'ราคา (บาท)' : `วันที่ (เช่น ${DATE_INPUT_EXAMPLE})`;
+                await ctx.editMessageCaption(`📝 <b>พิมพ์${fieldName}</b> ใหม่ส่งมาให้หน่อยครับ:`, { parse_mode: 'HTML' });
+            }
+            await ctx.answerCbQuery();
+        } catch (err) { logger.error('[Bot] Edit Field Error: %s', err.message); }
+    });
 
-    bot.on('callback_query', async (ctx) => {
-        if (ctx.callbackQuery.data.startsWith('export:')) {
-            const [_, period, filterType] = ctx.callbackQuery.data.split(':');
+    bot.action(/set_tag:(\d+)/, async (ctx) => {
+        try {
+            const index = parseInt(ctx.match[1], 10);
+            const state = userStates[ctx.chat.id];
+            if (!state || state.stage !== 'editing_bill' || !state.tagsOptions) {
+                await ctx.answerCbQuery('ข้อมูลหมดอายุ กรุณากดแก้ไขใหม่');
+                return;
+            }
+            const newTag = state.tagsOptions[index];
+            const id = state.billId;
+            
+            const bill = await Bill.findById(id).select('shopName tag').lean();
+            await Bill.findByIdAndUpdate(id, { tag: newTag.toUpperCase() });
+            // Remember this correction
+            if (bill?.shopName) {
+                await saveCorrection({ botName: name, shopName: bill.shopName, field: 'tag', correctedValue: newTag, originalValue: bill.tag || '' });
+            }
+            delete userStates[ctx.chat.id];
+            await ctx.editMessageCaption(`✅ <b>อัปเดตเรียบร้อย!</b>\nหมวดหมู่ใหม่: <b>${newTag.toUpperCase()}</b>`, { parse_mode: 'HTML', reply_markup: null });
+            await ctx.answerCbQuery();
+        } catch (err) { logger.error('[Bot] Set Tag Error: %s', err.message); }
+    });
+
+    bot.action('manage_cancel', async (ctx) => {
+        await ctx.deleteMessage().catch(() => {});
+        await ctx.answerCbQuery();
+    });
+
+    bot.action(/export:(.*):(.*)/, async (ctx) => {
+        try {
+            const period = ctx.match[1];
+            const filterType = ctx.match[2];
             const report = await getReport(name, period, null, null, filterType);
             const dateField = filterType === 'createdAt' ? 'createdAt' : 'timestamp';
-            const bills = await Bill.find({ botName: name, confirmed: true, [dateField]: { $gte: report.startDate, $lte: report.endDate } }).sort({ [dateField]: 1 });
-            await sendExcel(ctx, bills, `bills_${period}`);
+            const bills = await Bill.find({ botName: name, confirmed: true, [dateField]: { $gte: report.startDate, $lte: report.endDate } }).sort({ [dateField]: -1 });
+            await sendExcel(ctx, bills, `report_${period}_${name}`);
+            await ctx.answerCbQuery();
+        } catch (err) {
+            logger.error('[Bot] Export Callback Error: %s', err.message);
         }
     });
 

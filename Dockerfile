@@ -5,7 +5,6 @@ FROM node:18-slim
 WORKDIR /usr/src/app
 
 # Install app dependencies
-# A wildcard is used to ensure both package.json AND package-lock.json are copied
 COPY package*.json ./
 
 RUN npm install --production
@@ -16,8 +15,9 @@ COPY . .
 # Create directory for images
 RUN mkdir -p data/images
 
-# Expose port (if you add a web API later)
+# Expose port (Internal documentation)
 EXPOSE 3000
 
-# Start the bot
-CMD [ "node", "index.js" ]
+# Health check (Uses environment variable or default 3000)
+
+CMD ["node", "index.js"]

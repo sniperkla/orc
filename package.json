@@ -15,14 +15,17 @@
   "dependencies": {
     "@google-cloud/vision": "^5.3.6",
     "axios": "^1.16.0",
+    "axios-retry": "^4.5.0",
     "cloudinary": "^2.10.0",
     "dotenv": "^17.4.2",
     "exceljs": "^4.4.0",
     "form-data": "^4.0.5",
     "fs-extra": "^11.3.5",
     "groq-sdk": "^1.1.2",
+    "joi": "^18.2.1",
     "mongoose": "^9.6.1",
     "node-cron": "^4.2.1",
-    "telegraf": "^4.16.3"
+    "telegraf": "^4.16.3",
+    "winston": "^3.19.0"
   }
 }
