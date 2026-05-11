@@ -130,37 +130,61 @@ async function getCategoryBreakdown(botName, startDate, endDate, filterType = 't
 
 /**
  * Sends a collection of bill photos to a Telegram chatId.
+ * Multi-page bill pages are always kept together in the same sendMediaGroup chunk.
  */
+function getBillPhotoSources(bill) {
+    const remoteSources = Array.isArray(bill?.imageUrls)
+        ? bill.imageUrls.filter(Boolean)
+        : [];
+
+    if (remoteSources.length > 0) return remoteSources;
+    if (bill?.imageUrl) return [bill.imageUrl];
+    if (bill?.imagePath && fs.existsSync(bill.imagePath)) return [{ source: bill.imagePath }];
+    return [];
+}
+
 async function sendBillProofs(telegram, chatId, bills, prependPhoto = null) {
-    const validBills = bills.filter(b => b.imageUrl || (b.imagePath && fs.existsSync(b.imagePath)));
+    const validBills = bills
+        .map((bill) => ({ bill, sources: getBillPhotoSources(bill) }))
+        .filter(({ sources }) => sources.length > 0);
     if (validBills.length === 0 && !prependPhoto) return [];
 
-    let allMedia = [];
+    // Build per-bill page arrays so we never split a multi-page bill across chunks
+    const billPageGroups = validBills.map(({ bill, sources }) => {
+        const caption = `💰 ${bill.totalPrice.toLocaleString()} บาท | 📅 ${bill.timestamp.toLocaleString('th-TH')}`;
+        return sources.map((source, index) => ({
+            type: 'photo',
+            media: source,
+            caption: index === 0 ? caption : undefined
+        }));
+    });
+
+    // Chunk into groups of max 10, but NEVER split a single bill's pages across different chunks
+    const chunks = [];
+    let currentChunk = [];
+
     if (prependPhoto) {
-        allMedia.push({
+        currentChunk.push({
             type: 'photo',
             media: prependPhoto.source,
             caption: prependPhoto.caption || ''
         });
     }
 
-    validBills.forEach(b => {
-        const urls = (b.imageUrls && b.imageUrls.length > 0) ? b.imageUrls : [b.imageUrl || { source: b.imagePath }];
-        const caption = `💰 ${b.totalPrice.toLocaleString()} บาท | 📅 ${b.timestamp.toLocaleString('th-TH')}`;
-        
-        urls.forEach((url, index) => {
-            allMedia.push({
-                type: 'photo',
-                media: url,
-                caption: index === 0 ? caption : undefined
-            });
-        });
-    });
-
-    const chunks = [];
-    for (let i = 0; i < allMedia.length; i += 10) {
-        chunks.push(allMedia.slice(i, i + 10));
+    for (const billPages of billPageGroups) {
+        // If adding this bill's pages would exceed 10, flush the current chunk first
+        if (currentChunk.length > 0 && currentChunk.length + billPages.length > 10) {
+            chunks.push(currentChunk);
+            currentChunk = [];
+        }
+        currentChunk.push(...billPages);
+        // Flush if we hit exactly 10 (or exceeded due to a single bill with many pages)
+        if (currentChunk.length >= 10) {
+            chunks.push(currentChunk);
+            currentChunk = [];
+        }
     }
+    if (currentChunk.length > 0) chunks.push(currentChunk);
 
     const sentIds = [];
     for (const chunk of chunks) {
@@ -187,6 +211,9 @@ async function sendBillProofs(telegram, chatId, bills, prependPhoto = null) {
 async function sendManageableBills(ctx, bills) {
     const { Markup } = require('telegraf');
     for (const b of bills) {
+        const sources = getBillPhotoSources(b);
+        if (sources.length === 0) continue;
+
         const caption = `🏢 <b>${b.shopName || 'Unknown'}</b>\n` +
                         `💰 <b>ราคา:</b> ${b.totalPrice.toLocaleString()} บาท\n` +
                         `🏷️ <b>หมวดหมู่:</b> ${b.tag || 'OTHER'}\n` +
@@ -199,7 +226,7 @@ async function sendManageableBills(ctx, bills) {
             ]
         ]);
 
-        await ctx.replyWithPhoto(b.imageUrl || { source: b.imagePath }, {
+        await ctx.replyWithPhoto(sources[0], {
             caption,
             parse_mode: 'HTML',
             ...keyboard
@@ -213,6 +240,10 @@ async function sendManageableBills(ctx, bills) {
 async function sendGallerySlide(ctx, bills, index, params) {
     const { Markup } = require('telegraf');
     const b = bills[index];
+    const sources = getBillPhotoSources(b);
+    if (sources.length === 0) {
+        return ctx.reply('ไม่พบรูปบิลสำหรับรายการนี้');
+    }
     const total = bills.length;
     
     const caption = `<b>🖼️ รายการที่ ${index + 1} / ${total}</b>\n` +
@@ -234,7 +265,7 @@ async function sendGallerySlide(ctx, bills, index, params) {
 
     const media = { 
         type: 'photo', 
-        media: b.imageUrl || { source: b.imagePath }, 
+        media: sources[0], 
         caption, 
         parse_mode: 'HTML' 
     };
@@ -249,6 +280,7 @@ async function sendGallerySlide(ctx, bills, index, params) {
 module.exports = { 
     getReport, 
     getCategoryBreakdown, 
+    getBillPhotoSources,
     sendBillProofs, 
     sendManageableBills, 
     sendGallerySlide 

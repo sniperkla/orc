@@ -2,6 +2,7 @@ const axios = require('axios');
 const axiosRetry = require('axios-retry').default || require('axios-retry');
 const fs = require('fs');
 const path = require('path');
+const sharp = require('sharp');
 const config = require('./config');
 const logger = require('./logger');
 const { getKnownTags } = require('./utils/tag-cache');
@@ -10,6 +11,36 @@ const OCR_TIMEOUT_MS = 30000;
 const MAX_SAMPLE_REFERENCES = 6;
 const SAMPLE_TAG_CONFIDENCE_THRESHOLD = 0.55;
 const GENERIC_BANK_TAGS = new Set(['SCB', 'KBANK', 'KRUNGTHAI', 'BBL', 'TTB', 'UOB']);
+
+/**
+ * Compress a buffer for OCR: resize to max 1024px, JPEG quality 80.
+ * Good balance between readability and token cost.
+ */
+async function compressForOcr(buffer) {
+    try {
+        return await sharp(buffer)
+            .resize(1024, 1024, { fit: 'inside', withoutEnlargement: true })
+            .jpeg({ quality: 80 })
+            .toBuffer();
+    } catch {
+        return buffer; // fallback to original if sharp fails
+    }
+}
+
+/**
+ * Compress a buffer for classification: resize to max 768px, JPEG quality 65.
+ * Only needs to see layout/structure, not read fine text.
+ */
+async function compressForClassify(buffer) {
+    try {
+        return await sharp(buffer)
+            .resize(768, 768, { fit: 'inside', withoutEnlargement: true })
+            .jpeg({ quality: 65 })
+            .toBuffer();
+    } catch {
+        return buffer;
+    }
+}
 
 // Configure Retry
 axiosRetry(axios, { 
@@ -227,7 +258,9 @@ async function extractBillInfo(bufferOrBuffers, userCaption = '') {
     const tagHint = knownTags.length > 0 ? `Known Categories/Layouts: ${knownTags.join(', ')}.` : "";
 
     try {
-        const buffers = Array.isArray(bufferOrBuffers) ? bufferOrBuffers : [bufferOrBuffers];
+        const rawBuffers = Array.isArray(bufferOrBuffers) ? bufferOrBuffers : [bufferOrBuffers];
+        // Compress all images in parallel before sending to API
+        const buffers = await Promise.all(rawBuffers.map(compressForOcr));
         const url = 'https://openrouter.ai/api/v1/chat/completions';
         
         const systemPrompt = `Extract receipt data→JSON. Tags: ${tagHint || 'none'}.
@@ -273,7 +306,8 @@ PRICE RULES (critical): Use the PRINTED total line ("Total", "Grand Total", "ร
                     content: userContent,
                 },
             ],
-            response_format: { type: "json_object" }
+            response_format: { type: "json_object" },
+            max_tokens: 500
         };
 
         const response = await axios.post(url, payload, {
@@ -331,10 +365,12 @@ Examples:
 - Makro p1 + Makro p2 + SCB slip: {"groups": [[0, 1], [2]], "reasoning": "Makro pages continue (no total on p1); SCB slip is standalone"}
 - 2 complete Makro receipts (each has total): {"groups": [[0], [1]], "reasoning": "Both receipts are individually complete with their own total lines"}`;
 
+        // Compress images for classification — smaller size, only needs layout visibility
+        const compressedBuffers = await Promise.all(buffers.map(compressForClassify));
         const userContent = [{ type: 'text', text: 'Images:' }];
         
-        for (let i = 0; i < buffers.length; i++) {
-            const base64Image = buffers[i].toString('base64');
+        for (let i = 0; i < compressedBuffers.length; i++) {
+            const base64Image = compressedBuffers[i].toString('base64');
             userContent.push({
                 type: 'text',
                 text: `Image index ${i}:`
@@ -351,7 +387,8 @@ Examples:
                 { role: 'system', content: systemPrompt },
                 { role: 'user', content: userContent }
             ],
-            response_format: { type: "json_object" }
+            response_format: { type: 'json_object' },
+            max_tokens: 400
         };
 
         const response = await axios.post(url, payload, {

@@ -370,7 +370,7 @@ function createBot(botConfig) {
             ],
             [
                 Markup.button.callback('🏷️ แก้ไขหมวด', `manage_tag:${bill._id}:${sessionId}:${page}`),
-                ...(bill.imageUrl || bill.imagePath ? [Markup.button.callback('🖼️ ดูรูปบิล', `manage_photo:${bill._id}:${sessionId}:${page}`)] : [])
+                ...((bill.imageUrl || bill.imagePath || (Array.isArray(bill.imageUrls) && bill.imageUrls.length > 0)) ? [Markup.button.callback('🖼️ ดูรูปบิล', `manage_photo:${bill._id}:${sessionId}:${page}`)] : [])
             ],
             [
                 Markup.button.callback('🗑️ ลบรายการ', `manage_delete:${bill._id}:${sessionId}:${page}`),
@@ -405,7 +405,7 @@ function createBot(botConfig) {
             ],
             [
                 Markup.button.callback('🏷️ แก้ไขหมวด', `manage_tag:${bill._id}:${sessionId}:${page}`),
-                ...(bill.imageUrl || bill.imagePath ? [Markup.button.callback('🖼️ ดูรูปบิล', `manage_photo:${bill._id}:${sessionId}:${page}`)] : [])
+                ...((bill.imageUrl || bill.imagePath || (Array.isArray(bill.imageUrls) && bill.imageUrls.length > 0)) ? [Markup.button.callback('🖼️ ดูรูปบิล', `manage_photo:${bill._id}:${sessionId}:${page}`)] : [])
             ],
             [
                 Markup.button.callback('🗑️ ลบรายการ', `manage_delete:${bill._id}:${sessionId}:${page}`),
@@ -581,7 +581,12 @@ function createBot(botConfig) {
     bot.start(async (ctx) => {
         const chatId = ctx.chat.id;
         await Subscriber.findOneAndUpdate({ chatId, botName: name }, { active: true }, { upsert: true });
-        ctx.reply(`ยินดีต้อนรับสู่ระบบจัดการบิล ${name}! 📊`, mainMenu);
+        ctx.reply(
+            `ยินดีต้อนรับสู่ระบบจัดการบิล ${name}! 📊\n` +
+            `✅ เปิดการติดตามสำหรับบอทนี้แล้ว\n` +
+            `ℹ️ ถ้าคุณต้องการใช้งานครบทุกบอท ต้องกด Start ในแต่ละบอทแยกกัน 1 ครั้ง เพราะ Telegram อนุญาตให้แต่ละบอทส่งข้อความได้หลังจากผู้ใช้เริ่มแชทกับบอทนั้นแล้ว`,
+            mainMenu
+        );
     });
 
     bot.command('addsample', async (ctx) => {
@@ -720,17 +725,12 @@ function createBot(botConfig) {
             const page = Number(ctx.match[3]);
             const bill = await Bill.findById(billId);
 
-            if (!bill || (!bill.imageUrl && !bill.imagePath)) {
+            if (!bill || (!bill.imageUrl && !bill.imagePath && !(Array.isArray(bill.imageUrls) && bill.imageUrls.length > 0))) {
                 await ctx.answerCbQuery('ไม่พบรูปบิล');
                 return;
             }
 
-            await ctx.replyWithPhoto(bill.imageUrl || { source: bill.imagePath }, {
-                caption:
-                    `🏢 ${bill.shopName || 'ไม่ทราบร้าน'}\n` +
-                    `💰 ${bill.totalPrice.toLocaleString()} บาท\n` +
-                    `📅 ${formatManageDate(bill.timestamp)}`
-            });
+            await sendBillProofs(bot.telegram, ctx.chat.id, [bill]);
             await renderManageDetail(ctx, sessionId, billId, page);
             await ctx.answerCbQuery();
         } catch (err) { logger.error('[Bot] Manage Photo Error: %s', err.message); }
@@ -1076,6 +1076,7 @@ function createBot(botConfig) {
             if (aiIntent && aiIntent.startDate && aiIntent.endDate) {
                 let extraQuery = {};
                 let resolvedTargetLabel = '';
+                let resolvedItemLabel = '';
 
                 if (!aiIntent.tag && aiIntent.search_term) {
                     if (aiIntent.resolved_entity_type === 'tag' && aiIntent.resolved_entity_value) {
@@ -1107,9 +1108,8 @@ function createBot(botConfig) {
                                 aiIntent.fuzzyMatchNote = `🔍 ใกล้เคียงกับร้าน: <b>${winner.value}</b>`;
                             }
                         } else {
-                            // Truly no match at all - but don't hardcode a failure message.
-                            // Just clear the search term and let the AI Analyst look at the broader data.
-                            aiIntent.search_term = null;
+                            extraQuery.items = new RegExp(escapeRegex(aiIntent.search_term), 'i');
+                            resolvedItemLabel = aiIntent.search_term;
                         }
                     }
                 }
@@ -1171,6 +1171,7 @@ function createBot(botConfig) {
                     // === FAST PATH: View/lookup queries - show data summary without AI analysis ===
                     let tagMsg = aiIntent.tag ? ` (หมวดหมู่: ${aiIntent.tag})` : '';
                     if (resolvedTargetLabel) tagMsg += ` (ร้าน: ${resolvedTargetLabel})`;
+                    if (resolvedItemLabel) tagMsg += ` (รายการ: ${resolvedItemLabel})`;
                     const fuzzyLine = aiIntent.fuzzyMatchNote ? `${aiIntent.fuzzyMatchNote}\n` : '';
                     msg = `<b>🤖 AI Summary</b>${tagMsg}\n` +
                                 `<code>————————————————————————</code>\n` +
@@ -1197,6 +1198,7 @@ function createBot(botConfig) {
                     } else {
                         let tagMsg = aiIntent.tag ? ` (หมวดหมู่: ${aiIntent.tag})` : '';
                         if (resolvedTargetLabel) tagMsg += `${tagMsg ? ' ' : ' '} (ร้าน: ${resolvedTargetLabel})`;
+                        if (resolvedItemLabel) tagMsg += `${tagMsg ? ' ' : ' '} (รายการ: ${resolvedItemLabel})`;
                         const fuzzyLine = aiIntent.fuzzyMatchNote ? `${aiIntent.fuzzyMatchNote}\n` : '';
                         msg = `<b>🤖 AI Summary</b>${tagMsg}\n` +
                                     `<code>————————————————————————</code>\n` +

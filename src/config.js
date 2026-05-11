@@ -18,14 +18,37 @@ if (error) {
   throw new Error(`Config validation error: ${error.message}`);
 }
 
-// Automatically collect all keys starting with BOT_TOKEN
-const botTokens = Object.keys(process.env)
+function isPlaceholderToken(token) {
+  return /^(your_|changeme|replace_|example|placeholder|<)/i.test(String(token || '').trim());
+}
+
+const botTokenKeys = Object.keys(process.env)
   .filter(key => key.startsWith('BOT_TOKEN'))
-  .map(key => process.env[key].trim())
-  .filter(t => t);
+  .sort((left, right) => left.localeCompare(right, undefined, { numeric: true }));
+
+const seenBotTokens = new Set();
+const duplicateBotTokenKeys = [];
+const ignoredBotTokenKeys = [];
+const botTokens = [];
+
+for (const key of botTokenKeys) {
+  const token = String(process.env[key] || '').trim();
+  if (!token || isPlaceholderToken(token)) {
+    ignoredBotTokenKeys.push(key);
+    continue;
+  }
+
+  if (seenBotTokens.has(token)) {
+    duplicateBotTokenKeys.push(key);
+    continue;
+  }
+
+  seenBotTokens.add(token);
+  botTokens.push(token);
+}
 
 if (botTokens.length === 0) {
-  throw new Error('Config validation error: No BOT_TOKEN keys found in .env');
+  throw new Error('Config validation error: No valid BOT_TOKEN keys found in .env');
 }
 
 module.exports = {
@@ -39,5 +62,7 @@ module.exports = {
   openRouterApiKey: value.OPENROUTER_API_KEY,
   ocrModel: value.OCR_MODEL,
   botTokens: botTokens,
+  ignoredBotTokenKeys,
+  duplicateBotTokenKeys,
   port: value.PORT
 };

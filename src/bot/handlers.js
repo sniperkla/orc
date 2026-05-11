@@ -89,6 +89,33 @@ function buildOcrReviewState(data, parsedDate) {
     };
 }
 
+function isSuspiciousFutureBillDate(parsedDate) {
+    if (!(parsedDate instanceof Date) || Number.isNaN(parsedDate.getTime())) return false;
+
+    const now = new Date();
+    const allowedFutureMs = 24 * 60 * 60 * 1000;
+    return parsedDate.getTime() - now.getTime() > allowedFutureMs;
+}
+
+function markSuspiciousDateForReview(data, parsedDate) {
+    if (!data || !isSuspiciousFutureBillDate(parsedDate)) return data;
+
+    const uncertainFields = new Set(
+        (Array.isArray(data.uncertain_fields) ? data.uncertain_fields : [])
+            .map(normalizeReviewField)
+            .filter(Boolean)
+    );
+
+    uncertainFields.add('date');
+
+    return {
+        ...data,
+        needs_review: true,
+        uncertain_fields: [...uncertainFields],
+        confirmation_message: 'วันที่ในบิลมากกว่าวันปัจจุบัน กรุณาตรวจสอบวันที่ก่อนบันทึก'
+    };
+}
+
 function formatSuggestedPriceValue(price) {
     if (typeof price !== 'number' || Number.isNaN(price)) return '';
     return Number.isInteger(price) ? String(price) : String(price);
@@ -269,9 +296,13 @@ async function handlePhoto(ctx, name, userStates, mediaGroups) {
             : await fetchTelegramPhotoBuffer(ctx, ocrPhoto);
         const imageHash = crypto.createHash('md5').update(buffer).digest('hex');
 
-        // Duplicate Detection
-        const existing = await Bill.findOne({ imageHash, botName: name });
-        if (existing) return ctx.reply('⚠️ บิลนี้ถูกบันทึกไปแล้ว');
+        // Duplicate Detection for SINGLE photos only (not in media group)
+        // For media groups, we do duplicate checking at the group level below,
+        // so we don't abort the whole group just because one page was seen before.
+        if (!mediaGroupId) {
+            const existing = await Bill.findOne({ imageHash, botName: name });
+            if (existing) return ctx.reply('⚠️ บิลนี้ถูกบันทึกไปแล้ว');
+        }
 
         if (mediaGroupId) {
             if (!mediaGroups.has(mediaGroupId)) {
@@ -323,6 +354,22 @@ async function handlePhoto(ctx, name, userStates, mediaGroups) {
 
                         const isMultiPage = subGroupImages.length > 1;
                         const primaryImg = subGroupImages[0];
+                        const allHashes = subGroupImages.map(img => img.imageHash).filter(Boolean);
+
+                        // Group-level duplicate check: if ANY page of this group was seen before, skip the whole group
+                        if (allHashes.length > 0) {
+                            const dupExists = await Bill.findOne({
+                                botName: name,
+                                $or: [
+                                    { imageHash: { $in: allHashes } },
+                                    { imageHashes: { $elemMatch: { $in: allHashes } } }
+                                ]
+                            });
+                            if (dupExists) {
+                                logger.info('[MediaGroup] Skipping group [%s] — duplicate detected (matched hash)', indices.join(','));
+                                return { rejected: true, isDuplicate: true };
+                            }
+                        }
 
                         logger.info('[MediaGroup] Processing group [%s] (%s)', indices.join(','), isMultiPage ? `multi-page: ${subGroupImages.length} pages` : 'single');
 
@@ -354,27 +401,30 @@ async function handlePhoto(ctx, name, userStates, mediaGroups) {
                             indices.join(','), data.shop, data.price, data.is_receipt_like, data.bill_type);
 
                         const date = parseDate(data.date);
+                        const reviewedData = markSuspiciousDateForReview(data, date);
                         const rejection = shouldRejectNonReceipt(data, date);
                         if (rejection.reject) {
                             logger.warn('[MediaGroup] Rejected group [%s]: %s', indices.join(','), rejection.reason);
                             return { rejected: true };
                         }
 
-                        const categoryReview = buildCategoryReviewState(data, data.tag, knownTags);
-                        const reviewState = buildOcrReviewState(data, date);
+                        const categoryReview = buildCategoryReviewState(reviewedData, reviewedData.tag, knownTags);
+                        const reviewState = buildOcrReviewState(reviewedData, date);
 
                         const primaryUrl = cloudinaryUrls[0] || `http://upload.eaqdragon.com:82/images/${name}/${fileName}`;
                         const validUrls = cloudinaryUrls.filter(url => url);
                         if (validUrls.length === 0) validUrls.push(primaryUrl);
 
-                        const price = data.price || 0;
+                        const price = reviewedData.price || 0;
                         const billState = {
                             _id: billId, botName: name, imagePath: localPath, fileName,
                             price, date, stage: 'confirm_data', imageUrl: primaryUrl,
                             imageUrls: validUrls,
-                            shopName: data.shop, items: data.items, tag: data.tag,
-                            ocrRawDateText: data.date, imageHash: primaryImg.imageHash,
-                            cloudinaryUrl: cloudinaryUrls[0] || null, ocrText: JSON.stringify(data)
+                            shopName: reviewedData.shop, items: reviewedData.items, tag: reviewedData.tag,
+                            ocrRawDateText: reviewedData.raw_date_text || reviewedData.date,
+                            imageHash: primaryImg.imageHash,        // primary page hash
+                            imageHashes: allHashes,                  // ALL page hashes for future duplicate checks
+                            cloudinaryUrl: cloudinaryUrls[0] || null, ocrText: JSON.stringify(reviewedData)
                         };
 
                         return { billState, categoryReview, reviewState, price, primaryUrl, billId, indices };
@@ -383,7 +433,14 @@ async function handlePhoto(ctx, name, userStates, mediaGroups) {
                     // Process results sequentially (DB writes + queue order must be deterministic)
                     for (const result of groupResults) {
                         if (!result) continue;
-                        if (result.rejected) { rejectedCount++; continue; }
+                        if (result.rejected) {
+                            if (result.isDuplicate) {
+                                await ctx.reply('⚠️ บิลนี้ถูกบันทึกไปแล้ว (ตรวจพบซ้ำในกลุ่มรูปภาพ)');
+                            } else {
+                                rejectedCount++;
+                            }
+                            continue;
+                        }
 
                         const { billState, categoryReview, reviewState, price, primaryUrl, billId, indices } = result;
 
@@ -442,15 +499,16 @@ async function handlePhoto(ctx, name, userStates, mediaGroups) {
         const data = await ocr.extractBillInfo(ocrBuffer || buffer, userCaption);
         if (!data) return ctx.reply('❌ ไม่สามารถอ่านข้อมูลได้');
         const date = parseDate(data.date);
-        const rejection = shouldRejectNonReceipt(data, date);
+        const reviewedData = markSuspiciousDateForReview(data, date);
+        const rejection = shouldRejectNonReceipt(reviewedData, date);
         if (rejection.reject) {
             return ctx.reply(`🚫 ${rejection.reason}`);
         }
         const cloudinaryUrl = await uploadPromise;
 
-        const price = data.price || 0;
+        const price = reviewedData.price || 0;
         // Apply learned corrections for this shop before anything else
-        const { data: correctedData, correctionApplied } = await applyCorrections(name, data);
+        const { data: correctedData, correctionApplied } = await applyCorrections(name, reviewedData);
         // Preserve tag as returned from AI (may be Thai), fallback to OTHER
         const rawTag = String(correctedData.tag || 'OTHER').trim();
         const tag = normalizeTagDisplay(rawTag);
@@ -729,8 +787,19 @@ async function triggerSequentialReview(ctx, billState, categoryReview, reviewSta
     const tagDisplay = billState.tag ? `🏷️ หมวด: <b>${billState.tag}</b>\n` : '';
 
     // Show the photo for the current task
-    if (billState.imageUrl) {
-        await ctx.replyWithPhoto(billState.imageUrl, { caption: '🖼️ รูปภาพสำหรับรายการที่ต้องการตรวจสอบ' });
+    if (billState.imageUrl || (Array.isArray(billState.imageUrls) && billState.imageUrls.length > 0) || billState.imagePath) {
+        await ctx.reply('🖼️ รูปภาพสำหรับรายการที่ต้องการตรวจสอบ');
+        await sendBillProofs(ctx.telegram, chatId, [{
+            imageUrl: billState.imageUrl,
+            imageUrls: billState.imageUrls,
+            imagePath: billState.imagePath,
+            totalPrice: Number(billState.price || 0),
+            timestamp: billState.date || new Date()
+        }]).catch(async () => {
+            if (billState.imageUrl) {
+                await ctx.replyWithPhoto(billState.imageUrl, { caption: '🖼️ รูปภาพสำหรับรายการที่ต้องการตรวจสอบ' });
+            }
+        });
     }
 
     if (categoryReview.needsReview) {

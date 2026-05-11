@@ -3,7 +3,8 @@ const mongoose = require('mongoose');
 const BillSchema = new mongoose.Schema({
     botName:    { type: String, required: true },
     imagePath:  { type: String },                 // Local backup path
-    imageHash:  { type: String },                 // For duplicate detection
+    imageHash:  { type: String },                 // Primary page hash (for single-image bills)
+    imageHashes: [{ type: String }],              // All page hashes (for multi-page duplicate detection)
     imageUrl:   { type: String },                 // Canonical public image location (Cloudinary or Fallback)
     imageUrls:  [{ type: String }],               // Array of URLs for multi-page bills
     shopName:   { type: String },                 

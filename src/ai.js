@@ -186,7 +186,13 @@ function getBangkokDateContext() {
 
 function inferFilterType(normalizedMessage) {
     const createdAtHints = ['วันที่บันทึก', 'วันบันทึก', 'บันทึกวันที่', 'ที่บันทึก', 'บันทึกไว้', 'บันทึกเมื่อ', 'ตอนบันทึก', 'รายการที่บันทึก', 'รายการบันทึก', 'บิลที่บันทึก', 'บิลบันทึก', 'ถูกบันทึก'];
-    return fuzzyIncludesAny(normalizedMessage, createdAtHints) ? 'createdAt' : 'timestamp';
+
+    const hasCreatedAtHint = createdAtHints.some((phrase) => {
+        if (normalizedMessage.includes(phrase)) return true;
+        return hasApproxPhrase(normalizedMessage, phrase, { maxDistance: 1 });
+    });
+
+    return hasCreatedAtHint ? 'createdAt' : 'timestamp';
 }
 
 function extractKnownTag(userMessage, knownTags) {
@@ -227,7 +233,7 @@ function extractSearchTerm(userMessage, knownTags) {
     const removablePhrases = [
         'ขอดูบิล', 'ดูบิล', 'ขอบิล', 'บิล', 'รายการ', 'สรุปยอด', 'สรุป', 'ยอด',
         'ขอ', 'ดู', 'แสดง', 'ค้นหา', 'ของ', 'ที่บันทึก', 'วันที่บันทึก', 'ตามวันที่บันทึก',
-        'ตามวันที่ในบิล', 'วันที่ในบิล', 'ทั้งหมด', 'ให้หน่อย', 'หน่อย', 'ครับ', 'ค่ะ', 'คับ'
+        'ตามวันที่ในบิล', 'วันที่ในบิล', 'ตามวันที่ใบเสร็จ', 'ตามวันที่ในใบเสร็จ', 'วันที่ใบเสร็จ', 'วันที่ในใบเสร็จ', 'ในใบเสร็จ', 'ใบเสร็จ', 'ทั้งหมด', 'ให้หน่อย', 'หน่อย', 'ครับ', 'ค่ะ', 'คับ'
     ];
 
     removablePhrases
@@ -736,6 +742,7 @@ async function parseUserIntent(userMessage, options = {}) {
     const context = getBangkokDateContext();
     const memory = await getIntentMemory(options.botName);
     const knownTags = memory.knownTags;
+    const deterministicIntent = buildDeterministicIntent(userMessage, knownTags, context);
     
     let safeIntent = null;
 
@@ -793,12 +800,11 @@ JSON only:
         // Search term resolution is now done inside the intent prompt (no separate API call)
         return safeIntent;
     } catch (err) {
-        logger.error('[AI] Intent parsing failed, falling back to deterministic: %s', err.message);
+        logger.error(`[AI] Intent parsing failed, falling back to deterministic: ${err.response?.data?.error?.message || err.message}`);
     }
     }
 
-    // Truly nothing found
-    return null;
+    return deterministicIntent ? sanitizeIntent(deterministicIntent, userMessage, knownTags, context) : null;
 }
 
 function looksLikeFinancialQuery(text) {
