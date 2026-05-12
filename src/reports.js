@@ -4,6 +4,13 @@ const { getKnownTags } = require('./utils/tag-cache');
 const BANGKOK_TZ = 'Asia/Bangkok';
 const BANGKOK_OFFSET_MS = 7 * 60 * 60 * 1000;
 
+function formatBangkokDate(date) {
+    if (!date) return 'ไม่ระบุวันที่';
+    try {
+        return new Date(date).toLocaleString('th-TH', { timeZone: BANGKOK_TZ, year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    } catch { return String(date); }
+}
+
 function getBangkokDateParts(date = new Date()) {
     const formatter = new Intl.DateTimeFormat('en-CA', {
         timeZone: BANGKOK_TZ,
@@ -60,13 +67,17 @@ async function getReport(botName, period = null, startDateStr = null, endDateStr
             endDate = createBangkokBoundary(today.year, today.month, today.day, true);
         } else if (period === 'month') {
             startDate = createBangkokBoundary(today.year, today.month, 1, false);
-            endDate = createBangkokBoundary(today.year, today.month, today.day, true);
+            // End of the current calendar month (include future-dated bills within this month)
+            const lastDayOfMonth = new Date(Date.UTC(today.year, today.month, 0)).getUTCDate(); // day-0 of next month = last day of this month
+            endDate = createBangkokBoundary(today.year, today.month, lastDayOfMonth, true);
         } else if (period === 'year') {
             startDate = createBangkokBoundary(today.year, 1, 1, false);
-            endDate = createBangkokBoundary(today.year, today.month, today.day, true);
+            // End of the current calendar year (include future-dated bills within this year)
+            endDate = createBangkokBoundary(today.year, 12, 31, true);
         } else {
             startDate = new Date(0);
-            endDate = now;
+            // Extend to end of current year so future-dated bills (e.g. next month) are included
+            endDate = createBangkokBoundary(today.year, 12, 31, true);
         }
     }
 
@@ -151,7 +162,8 @@ async function sendBillProofs(telegram, chatId, bills, prependPhoto = null) {
 
     // Build per-bill page arrays so we never split a multi-page bill across chunks
     const billPageGroups = validBills.map(({ bill, sources }) => {
-        const caption = `💰 ${bill.totalPrice.toLocaleString()} บาท | 📅 ${bill.timestamp.toLocaleString('th-TH')}`;
+        const dateField = bill._filterType === 'createdAt' ? bill.createdAt : bill.timestamp;
+        const caption = `💰 ${(bill.totalPrice || 0).toLocaleString()} บาท | 📅 ${formatBangkokDate(dateField || bill.timestamp || bill.createdAt)}`;
         return sources.map((source, index) => ({
             type: 'photo',
             media: source,
@@ -215,9 +227,10 @@ async function sendManageableBills(ctx, bills) {
         if (sources.length === 0) continue;
 
         const caption = `🏢 <b>${b.shopName || 'Unknown'}</b>\n` +
-                        `💰 <b>ราคา:</b> ${b.totalPrice.toLocaleString()} บาท\n` +
+                        `💰 <b>ราคา:</b> ${(b.totalPrice || 0).toLocaleString()} บาท\n` +
                         `🏷️ <b>หมวดหมู่:</b> ${b.tag || 'OTHER'}\n` +
-                        `📅 <b>วันที่:</b> ${b.timestamp.toLocaleString('th-TH')}`;
+                        `📅 <b>วันที่บิล:</b> ${formatBangkokDate(b.timestamp)}\n` +
+                        `📝 <b>บันทึกเมื่อ:</b> ${formatBangkokDate(b.createdAt)}`;
         
         const keyboard = Markup.inlineKeyboard([
             [
@@ -249,9 +262,10 @@ async function sendGallerySlide(ctx, bills, index, params) {
     const caption = `<b>🖼️ รายการที่ ${index + 1} / ${total}</b>\n` +
                     `<code>————————————————————————</code>\n` +
                     `🏢 <b>ร้าน:</b> ${b.shopName || 'Unknown'}\n` +
-                    `💰 <b>ราคา:</b> ${b.totalPrice.toLocaleString()} บาท\n` +
+                    `💰 <b>ราคา:</b> ${(b.totalPrice || 0).toLocaleString()} บาท\n` +
                     `🏷️ <b>หมวดหมู่:</b> ${b.tag || 'OTHER'}\n` +
-                    `📅 <b>วันที่:</b> ${b.timestamp.toLocaleString('th-TH')}`;
+                    `📅 <b>วันที่บิล:</b> ${formatBangkokDate(b.timestamp)}\n` +
+                    `📝 <b>บันทึกเมื่อ:</b> ${formatBangkokDate(b.createdAt)}`;
 
     const navButtons = [];
     if (index > 0) navButtons.push(Markup.button.callback('⬅️ ก่อนหน้า', `gal:${params}:${index - 1}`));

@@ -3,7 +3,7 @@ const { Markup } = require('telegraf');
 const mainMenu = Markup.keyboard([
     ['📊 ดูตามวันที่ในใบเสร็จ', '📝 ดูตามวันที่บันทึก'],
     ['📥 ดาวน์โหลด Excel ทั้งหมด', '🔍 ค้นหาด่วน'],
-    ['� เทรน AI']
+    ['🧠 เทรน AI']
 ]).resize();
 
 const billMenu = Markup.keyboard([
@@ -12,8 +12,8 @@ const billMenu = Markup.keyboard([
 ]).resize();
 
 const recordMenu = Markup.keyboard([
-    ['🆕 บันทึกวันนี้', '�️ บันทึกเดือนนี้'],
-    ['� บันทึกรายปี', '� กลับเมนูหลัก']
+    ['🆕 บันทึกวันนี้', '🗓️ บันทึกเดือนนี้'],
+    ['📅 บันทึกรายปี', '🔙 กลับเมนูหลัก']
 ]).resize();
 
 const cancelMenu = Markup.keyboard([

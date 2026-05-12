@@ -1,6 +1,7 @@
 const { Telegraf, Markup } = require('telegraf');
 const Bill = require('./models/Bill');
 const Subscriber = require('./models/Subscriber');
+const config = require('./config');
 const logger = require('./logger');
 const storage = require('./storage');
 const { getReport, getCategoryBreakdown, sendBillProofs } = require('./reports');
@@ -24,6 +25,7 @@ function createBot(botConfig) {
     bot.botName = name;
     const MANAGE_PAGE_SIZE = 5;
     const MANAGE_SESSION_LIMIT = 100;
+    const SEARCH_EXPLANATION_CONFIDENCE_THRESHOLD = config.searchExplanationConfidenceThreshold;
 
     function runInBackground(task, label) {
         Promise.resolve()
@@ -78,30 +80,216 @@ function createBot(botConfig) {
         return 1 - (levenshteinDistance(normalizedTerm, normalizedCandidate) / maxLength);
     }
 
-    async function resolveEntityRequest(searchTerm) {
-        const [tags, shops] = await Promise.all([
+    function buildContainsRegex(term) {
+        const escaped = escapeRegex(term);
+        return new RegExp(escaped.replace(/\s+/g, '\\s*'), 'i');
+    }
+
+    function scoreFieldCandidate(searchTerm, candidate, type) {
+        const baseScore = scoreEntityMatch(searchTerm, candidate);
+        if (!baseScore) return 0;
+
+        const weights = {
+            tag: 1.15,
+            shop: 1,
+            item: 0.95,
+            text: 0.7
+        };
+
+        const weightedScore = baseScore * (weights[type] || 1);
+        return Math.min(weightedScore, 1.25);
+    }
+
+    function getSearchMatchSourceLabel(type) {
+        const labels = {
+            tag: 'หมวดหมู่',
+            shop: 'ชื่อร้าน',
+            item: 'รายการสินค้า',
+            text: 'ข้อความ OCR'
+        };
+
+        return labels[type] || 'ข้อมูลบิล';
+    }
+
+    function formatSearchConfidence(score) {
+        if (typeof score !== 'number' || Number.isNaN(score)) return '';
+        const normalizedScore = Math.max(0, Math.min(score / 1.25, 1));
+        return `${Math.round(normalizedScore * 100)}%`;
+    }
+
+    function normalizeSearchConfidence(score) {
+        if (typeof score !== 'number' || Number.isNaN(score)) return 0;
+        return Math.max(0, Math.min(score / 1.25, 1));
+    }
+
+    function summarizeTopSearchFields(suggestions = [], limit = 2) {
+        const seenTypes = new Set();
+        const labels = [];
+
+        for (const suggestion of suggestions) {
+            if (!suggestion?.type || seenTypes.has(suggestion.type)) continue;
+            seenTypes.add(suggestion.type);
+            labels.push(getSearchMatchSourceLabel(suggestion.type));
+            if (labels.length >= limit) break;
+        }
+
+        return labels;
+    }
+
+    function buildSearchMatchExplanation(match, suggestions = [], options = {}) {
+        if (!match?.type) return '';
+
+        const confidence = normalizeSearchConfidence(match.score);
+        const forceShow = options.forceShow === true;
+        if (!forceShow && confidence >= SEARCH_EXPLANATION_CONFIDENCE_THRESHOLD) {
+            return '';
+        }
+
+        const sourceLabel = getSearchMatchSourceLabel(match.type);
+        const suffix = match.type === 'item' || match.type === 'text'
+            ? `: <b>${match.value}</b>`
+            : '';
+        const confidenceText = formatSearchConfidence(match.score);
+        const fieldHints = summarizeTopSearchFields(suggestions)
+            .filter((label) => label !== sourceLabel)
+            .slice(0, 2);
+
+        const detailParts = [];
+        if (confidenceText) detailParts.push(`ความมั่นใจ ${confidenceText}`);
+        if (fieldHints.length > 0) detailParts.push(`ดูเพิ่มจาก ${fieldHints.join(', ')}`);
+        const detailText = detailParts.length > 0 ? ` (${detailParts.join(' • ')})` : '';
+
+        return `🎯 ค้นเจอจาก${sourceLabel}${suffix}${detailText}`;
+    }
+
+    async function resolveSearchRequest(searchTerm, options = {}) {
+        const preferredField = options.preferredField || null;
+        const regex = buildContainsRegex(searchTerm);
+        const [tags, shops, bills] = await Promise.all([
             Bill.distinct('tag', { botName: name, confirmed: true, tag: { $nin: [null, ''] } }),
-            Bill.distinct('shopName', { botName: name, confirmed: true, shopName: { $nin: [null, ''] } })
+            Bill.distinct('shopName', { botName: name, confirmed: true, shopName: { $nin: [null, ''] } }),
+            Bill.find({
+                botName: name,
+                confirmed: true,
+                $or: [
+                    { items: regex },
+                    { shopName: regex },
+                    { tag: regex },
+                    { ocrText: regex }
+                ]
+            })
+                .sort({ createdAt: -1 })
+                .limit(40)
+                .select({ shopName: 1, items: 1, tag: 1, ocrText: 1 })
+                .lean()
         ]);
 
+        if (preferredField === 'shop') {
+            const matchedShop = shops.find((value) => regex.test(String(value || '')));
+            return {
+                mode: matchedShop ? 'resolved' : 'fallback',
+                type: 'shop',
+                value: matchedShop || searchTerm,
+                regex,
+                suggestions: shops
+                    .map((value) => ({ type: 'shop', value, score: scoreFieldCandidate(searchTerm, value, 'shop') }))
+                    .filter((entry) => entry.score >= 0.35)
+                    .sort((left, right) => right.score - left.score)
+                    .slice(0, 5),
+                explanation: matchedShop
+                    ? `🎯 ค้นหาแบบเจาะจงในชื่อร้าน: <b>${matchedShop}</b>`
+                    : `🔎 ค้นหาแบบเจาะจงในชื่อร้าน: <b>${searchTerm}</b>`
+            };
+        }
+
+        if (preferredField === 'item') {
+            return {
+                mode: 'fallback',
+                type: 'item',
+                value: searchTerm,
+                regex,
+                suggestions: [],
+                explanation: `🔎 ค้นหาแบบเจาะจงในรายการสินค้า: <b>${searchTerm}</b>`
+            };
+        }
+
         const candidates = [
-            ...tags.map((value) => ({ type: 'tag', value })),
-            ...shops.map((value) => ({ type: 'shop', value }))
-        ]
-            .map((entry) => ({ ...entry, score: scoreEntityMatch(searchTerm, entry.value) }))
+            ...tags.map((value) => ({ type: 'tag', value, score: scoreFieldCandidate(searchTerm, value, 'tag') })),
+            ...shops.map((value) => ({ type: 'shop', value, score: scoreFieldCandidate(searchTerm, value, 'shop') }))
+        ];
+
+        for (const bill of bills) {
+            if (bill.items) {
+                candidates.push({
+                    type: 'item',
+                    value: bill.items,
+                    score: scoreFieldCandidate(searchTerm, bill.items, 'item')
+                });
+            }
+            if (bill.ocrText) {
+                candidates.push({
+                    type: 'text',
+                    value: bill.ocrText,
+                    score: scoreFieldCandidate(searchTerm, bill.ocrText, 'text')
+                });
+            }
+        }
+
+        const ranked = candidates
             .filter((entry) => entry.score >= 0.35)
-            .sort((a, b) => b.score - a.score);
+            .sort((left, right) => right.score - left.score)
+            .slice(0, 8);
 
-        const best = candidates[0] || null;
-        if (best && best.score >= 0.92) {
-            return { mode: 'resolved', type: best.type, value: best.value, score: best.score, suggestions: candidates.slice(0, 5) };
+        const best = ranked[0] || null;
+        if (!best) {
+            return {
+                mode: 'fallback',
+                type: 'item',
+                value: searchTerm,
+                regex,
+                suggestions: [],
+                explanation: buildSearchMatchExplanation({ type: 'item', value: searchTerm, score: 0.45 }, [], { forceShow: true })
+            };
         }
 
-        if (best && best.score >= 0.72 && best.type === 'shop') {
-            return { mode: 'resolved', type: best.type, value: best.value, score: best.score, suggestions: candidates.slice(0, 5) };
+        if (best.type === 'tag' && best.score >= 0.88) {
+            return { mode: 'resolved', type: 'tag', value: best.value, regex, suggestions: ranked, explanation: buildSearchMatchExplanation(best, ranked) };
         }
 
-        return { mode: 'suggest', suggestions: candidates.slice(0, 5) };
+        if (best.type === 'shop' && best.score >= 0.72) {
+            return { mode: 'resolved', type: 'shop', value: best.value, regex, suggestions: ranked, explanation: buildSearchMatchExplanation(best, ranked) };
+        }
+
+        if (best.type === 'item' && best.score >= 0.55) {
+            return { mode: 'resolved', type: 'item', value: searchTerm, regex, suggestions: ranked, explanation: buildSearchMatchExplanation(best, ranked) };
+        }
+
+        return {
+            mode: 'fallback',
+            type: best.type === 'text' ? 'item' : best.type,
+            value: searchTerm,
+            regex,
+            suggestions: ranked,
+            explanation: buildSearchMatchExplanation(best, ranked, { forceShow: true })
+        };
+    }
+
+    async function resolveEntityRequest(searchTerm) {
+        const resolved = await resolveSearchRequest(searchTerm);
+        if (resolved.mode === 'resolved' && ['tag', 'shop'].includes(resolved.type)) {
+            return {
+                mode: 'resolved',
+                type: resolved.type,
+                value: resolved.value,
+                score: resolved.suggestions?.[0]?.score || 0,
+                suggestions: (resolved.suggestions || []).filter((entry) => ['tag', 'shop'].includes(entry.type)).slice(0, 5)
+            };
+        }
+
+        return {
+            mode: 'suggest',
+            suggestions: (resolved.suggestions || []).filter((entry) => ['tag', 'shop'].includes(entry.type)).slice(0, 5)
+        };
     }
 
     function parsePriceInput(text) {
@@ -530,15 +718,8 @@ function createBot(botConfig) {
             item.total > 0 && (!chartTag || item.tag === chartTag)
         ));
         const chartBuffer = await generateSpendChartBuffer(chartData, title);
-        let prependPhoto = null;
         if (chartBuffer) {
-            prependPhoto = { source: { source: chartBuffer }, caption: title };
-        }
-
-        const sentIds = await sendBillProofs(bot.telegram, chatId, bills, prependPhoto);
-        if (sessionId && sentIds.length > 0) {
-            const session = manageSessions.get(sessionId);
-            if (session) session.proofMessageIds = [...(session.proofMessageIds || []), ...sentIds];
+            await bot.telegram.sendPhoto(chatId, { source: chartBuffer }, { caption: title });
         }
     }
 
@@ -547,17 +728,30 @@ function createBot(botConfig) {
         return Markup.inlineKeyboard(buttons, { columns: 2 });
     }
 
-    function getQuickReportConfig(text) {
-        const quickReports = {
-            '📈 สรุปยอดวันนี้': { period: 'today', filterType: 'timestamp' },
-            '🗓️ ยอดเดือนนี้': { period: 'month', filterType: 'timestamp' },
-            '📅 ยอดรายปี': { period: 'year', filterType: 'timestamp' },
-            '🆕 บันทึกวันนี้': { period: 'today', filterType: 'createdAt' },
-            '🗓️ บันทึกเดือนนี้': { period: 'month', filterType: 'createdAt' },
-            '📅 บันทึกรายปี': { period: 'year', filterType: 'createdAt' }
-        };
+    // Strip emoji, variation selectors (U+FE0F), and leading/trailing whitespace
+    // so menu text matching is immune to corrupted/variant emoji bytes.
+    function normalizeMenuText(text) {
+        return (text || '')
+            .replace(/\uFFFD/g, '')           // replacement characters from broken emoji
+            .replace(/[\uFE00-\uFE0F]/g, '')  // variation selectors (e.g. U+FE0F after 🗓)
+            .replace(/[\u200B-\u200D\uFEFF]/g, '') // zero-width chars
+            // Remove all emoji (broad unicode range)
+            .replace(/[\u{1F000}-\u{1FFFF}\u{2600}-\u{27FF}\u{2B00}-\u{2BFF}\u{1F300}-\u{1F9FF}]/gu, '')
+            .trim();
+    }
 
-        return quickReports[text] || null;
+    const QUICK_REPORT_MAP = [
+        { label: 'สรุปยอดวันนี้',   period: 'today', filterType: 'timestamp' },
+        { label: 'ยอดเดือนนี้',     period: 'month', filterType: 'timestamp' },
+        { label: 'ยอดรายปี',        period: 'year',  filterType: 'timestamp' },
+        { label: 'บันทึกวันนี้',    period: 'today', filterType: 'createdAt' },
+        { label: 'บันทึกเดือนนี้',  period: 'month', filterType: 'createdAt' },
+        { label: 'บันทึกรายปี',     period: 'year',  filterType: 'createdAt' },
+    ];
+
+    function getQuickReportConfig(text) {
+        const normalized = normalizeMenuText(text);
+        return QUICK_REPORT_MAP.find(r => normalizeMenuText(r.label) === normalized) || null;
     }
 
     async function promptSampleCategory(ctx) {
@@ -828,15 +1022,16 @@ function createBot(botConfig) {
             const text = ctx.message.text;
             const state = userStates[chatId];
 
-            if (text === '📊 ดูตามวันที่ในใบเสร็จ') { delete userStates[chatId]; return ctx.reply('📂 เลือกช่วงเวลา:', billMenu); }
-            if (text === '📝 ดูตามวันที่บันทึก') { delete userStates[chatId]; return ctx.reply('📂 เลือกช่วงเวลา:', recordMenu); }
-            if (text === '🔙 กลับเมนูหลัก') { delete userStates[chatId]; return ctx.reply('🏠 เมนูหลัก:', mainMenu); }
+            const normText = normalizeMenuText(text);
+            if (normText === 'ดูตามวันที่ในใบเสร็จ') { delete userStates[chatId]; return ctx.reply('📂 เลือกช่วงเวลา:', billMenu); }
+            if (normText === 'ดูตามวันที่บันทึก')     { delete userStates[chatId]; return ctx.reply('📂 เลือกช่วงเวลา:', recordMenu); }
+            if (normText === 'กลับเมนูหลัก')          { delete userStates[chatId]; return ctx.reply('🏠 เมนูหลัก:', mainMenu); }
 
-            if (['🗑️ ยกเลิก', 'cancel', '/cancel', 'exit', 'reset', 'ล้างสถานะ', 'ยกเลิก'].includes(text.toLowerCase())) {
+            if (['ยกเลิก', 'cancel', '/cancel', 'exit', 'reset', 'ล้างสถานะ'].includes(normText.toLowerCase()) || normText.toLowerCase() === 'ยกเลิก') {
                 delete userStates[chatId];
                 return ctx.reply('⚠️ ล้างสถานะการทำงานเดิมแล้วครับ คุณสามารถพิมพ์คำสั่งใหม่ได้เลย', mainMenu);
             }
-            if (text === '🧠 เทรน AI') {
+            if (normText === 'เทรน AI') {
                 return promptSampleCategory(ctx);
             }
 
@@ -871,7 +1066,7 @@ function createBot(botConfig) {
                 return;
             }
 
-            if (text === '📥 ดาวน์โหลด Excel ทั้งหมด') {
+            if (normText === 'ดาวน์โหลด Excel ทั้งหมด') {
                 const bills = await Bill.find({ botName: name, confirmed: true }).sort({ timestamp: -1 });
                 await sendExcel(ctx, bills, `all_bills_${name}`);
                 return;
@@ -1077,47 +1272,90 @@ function createBot(botConfig) {
                 let extraQuery = {};
                 let resolvedTargetLabel = '';
                 let resolvedItemLabel = '';
+                let searchMatchExplanation = '';
 
                 if (!aiIntent.tag && aiIntent.search_term) {
                     if (aiIntent.resolved_entity_type === 'tag' && aiIntent.resolved_entity_value) {
                         aiIntent.tag = aiIntent.resolved_entity_value.toUpperCase();
-                    } else if (aiIntent.resolved_entity_type === 'shop' && aiIntent.resolved_entity_value) {
-                        extraQuery.shopName = new RegExp(`^${escapeRegex(aiIntent.resolved_entity_value)}$`, 'i');
+                    } else if (aiIntent.resolved_entity_type === 'shop' && aiIntent.resolved_entity_value && aiIntent.search_field !== 'item') {
+                        // Use contains regex (not ^exact$) so "makro" matches "Makro Thailand", "MAKRO", etc.
+                        // Also include ocrText fallback in case shopName was parsed differently
+                        const shopRegex = buildContainsRegex(aiIntent.resolved_entity_value);
+                        extraQuery.$or = [{ shopName: shopRegex }, { ocrText: shopRegex }];
                         resolvedTargetLabel = aiIntent.resolved_entity_value;
+                    } else if (aiIntent.search_field === 'item') {
+                        // User explicitly asked by line item — skip shop scoring entirely
+                        const regex = buildContainsRegex(aiIntent.search_term);
+                        extraQuery.$or = [{ items: regex }, { ocrText: regex }];
+                        resolvedItemLabel = aiIntent.search_term;
+                        aiIntent.fuzzyMatchNote = `🔍 ค้นหาในรายการสินค้า: <b>${aiIntent.search_term}</b>`;
+                    } else if (aiIntent.search_field === 'shop') {
+                        // User explicitly asked by shop name — contains match + ocrText fallback
+                        const regex = buildContainsRegex(aiIntent.search_term);
+                        extraQuery.$or = [{ shopName: regex }, { ocrText: regex }];
+                        resolvedTargetLabel = aiIntent.search_term;
+                        aiIntent.fuzzyMatchNote = `🔍 ค้นหาในชื่อร้าน: <b>${aiIntent.search_term}</b>`;
+                    } else if (Array.isArray(aiIntent.entity_suggestions) && aiIntent.entity_suggestions.length > 0) {
+                        const regex = buildContainsRegex(aiIntent.search_term);
+                        extraQuery.$or = [
+                            { shopName: regex },
+                            { items: regex },
+                            { ocrText: regex }
+                        ];
+                        const suggestionText = aiIntent.entity_suggestions
+                            .slice(0, 3)
+                            .map((entry) => `${entry.type === 'tag' ? 'หมวด' : 'ร้าน'}: <b>${entry.value}</b>`)
+                            .join(' • ');
+                        searchMatchExplanation = `🤖 AI ยังไม่ฟันธง จึงค้นหาตามคำตรง ๆ และมีตัวเลือกใกล้เคียง: ${suggestionText}`;
                     } else {
-                        // Auto-pick best near-match instead of asking user to clarify
-                        const aiTopSuggestion = Array.isArray(aiIntent.suggestions) && aiIntent.suggestions.length > 0
-                            ? aiIntent.suggestions[0]
-                            : null;
+                        const resolvedSearch = await resolveSearchRequest(aiIntent.search_term, { preferredField: aiIntent.search_field });
+                        const topSuggestion = resolvedSearch.suggestions?.[0] || null;
+                        searchMatchExplanation = resolvedSearch.explanation || '';
 
-                        // Also run local fuzzy matcher as backup
-                        const localResolved = await resolveEntityRequest(aiIntent.search_term);
-                        const localTop = localResolved.suggestions?.[0] || null;
-
-                        // Pick winner: prefer AI top if it exists, otherwise use local fuzzy top
-                        const winner = aiTopSuggestion || (localTop ? { type: localTop.type, value: localTop.value } : null);
-
-                        if (winner) {
-                            // Apply the best match automatically
-                            if (winner.type === 'tag') {
-                                aiIntent.tag = winner.value.toUpperCase();
-                                aiIntent.fuzzyMatchNote = `🔍 ใกล้เคียงกับหมวด: <b>${winner.value}</b>`;
-                            } else if (winner.type === 'shop') {
-                                extraQuery.shopName = new RegExp(`^${escapeRegex(winner.value)}$`, 'i');
-                                resolvedTargetLabel = winner.value;
-                                aiIntent.fuzzyMatchNote = `🔍 ใกล้เคียงกับร้าน: <b>${winner.value}</b>`;
+                        if (resolvedSearch.mode === 'resolved') {
+                            if (resolvedSearch.type === 'tag') {
+                                aiIntent.tag = resolvedSearch.value.toUpperCase();
+                                aiIntent.fuzzyMatchNote = `🔍 ใกล้เคียงกับหมวด: <b>${resolvedSearch.value}</b>`;
+                            } else if (resolvedSearch.type === 'shop') {
+                                const shopRegex = buildContainsRegex(resolvedSearch.value);
+                                extraQuery.$or = [{ shopName: shopRegex }, { ocrText: shopRegex }];
+                                resolvedTargetLabel = resolvedSearch.value;
+                                aiIntent.fuzzyMatchNote = `🔍 ใกล้เคียงกับร้าน: <b>${resolvedSearch.value}</b>`;
+                            } else {
+                                extraQuery.$or = [
+                                    { items: resolvedSearch.regex },
+                                    { ocrText: resolvedSearch.regex }
+                                ];
+                                resolvedItemLabel = resolvedSearch.value;
+                                if (topSuggestion && topSuggestion.value && normalizeEntityText(topSuggestion.value) !== normalizeEntityText(aiIntent.search_term)) {
+                                    aiIntent.fuzzyMatchNote = `🔍 ใกล้เคียงกับรายการ: <b>${resolvedSearch.value}</b>`;
+                                }
                             }
                         } else {
-                            extraQuery.items = new RegExp(escapeRegex(aiIntent.search_term), 'i');
-                            resolvedItemLabel = aiIntent.search_term;
+                            if (resolvedSearch.type === 'shop') {
+                                extraQuery.$or = [{ shopName: resolvedSearch.regex }, { ocrText: resolvedSearch.regex }];
+                                resolvedTargetLabel = aiIntent.search_term;
+                            } else {
+                                extraQuery.$or = [
+                                    { items: resolvedSearch.regex },
+                                    { ocrText: resolvedSearch.regex }
+                                ];
+                                resolvedItemLabel = aiIntent.search_term;
+                            }
+
+                            if (topSuggestion?.type === 'tag' && topSuggestion.value) {
+                                aiIntent.fuzzyMatchNote = `🔍 พบคำใกล้เคียงในหมวด: <b>${topSuggestion.value}</b>`;
+                            } else if (topSuggestion?.type === 'shop' && topSuggestion.value) {
+                                aiIntent.fuzzyMatchNote = `🔍 พบคำใกล้เคียงในร้าน: <b>${topSuggestion.value}</b>`;
+                            }
                         }
                     }
                 }
 
                 if (aiIntent.min_price !== null || aiIntent.max_price !== null) {
                     extraQuery.totalPrice = {};
-                    if (aiIntent.min_price !== null) extraQuery.totalPrice.$gte = aiIntent.min_price;
-                    if (aiIntent.max_price !== null) extraQuery.totalPrice.$lte = aiIntent.max_price;
+                    if (aiIntent.min_price !== null) extraQuery.totalPrice[`$${aiIntent.min_price_op || 'gte'}`] = aiIntent.min_price;
+                    if (aiIntent.max_price !== null) extraQuery.totalPrice[`$${aiIntent.max_price_op || 'lte'}`] = aiIntent.max_price;
                 }
                 const sortOption = aiIntent.sort_by_price ? { totalPrice: aiIntent.sort_by_price === 'desc' ? -1 : 1 } : null;
                 // For sort queries (แพงที่สุด/ถูกที่สุด), limit manage results to top N
@@ -1168,17 +1406,43 @@ function createBot(botConfig) {
                         msg = '🤔 ไม่พบบิลในช่วงเวลาที่ระบุครับ';
                     }
                 } else if (aiIntent.query_type === 'view' || aiIntent.query_type !== 'summary') {
-                    // === FAST PATH: View/lookup queries - show data summary without AI analysis ===
+                    // === FAST PATH: View/lookup queries - show data + inline bill list ===
                     let tagMsg = aiIntent.tag ? ` (หมวดหมู่: ${aiIntent.tag})` : '';
                     if (resolvedTargetLabel) tagMsg += ` (ร้าน: ${resolvedTargetLabel})`;
                     if (resolvedItemLabel) tagMsg += ` (รายการ: ${resolvedItemLabel})`;
                     const fuzzyLine = aiIntent.fuzzyMatchNote ? `${aiIntent.fuzzyMatchNote}\n` : '';
+                    const explanationLine = searchMatchExplanation ? `${searchMatchExplanation}\n` : '';
+
+                    let billListLines = '';
+                    if (report.count > 0) {
+                        const dateField = filterType === 'createdAt' ? 'createdAt' : 'timestamp';
+                        const { query: viewQuery, sortOption: viewSort } = buildManageQuery(getManageSession(manageSessionId));
+                        const previewBills = await Bill.find(viewQuery)
+                            .sort(viewSort || { [dateField]: -1 })
+                            .limit(5)
+                            .lean();
+                        if (previewBills.length > 0) {
+                            const billLines = previewBills.map((b, i) => {
+                                const shop = b.shopName || 'ไม่ระบุร้าน';
+                                const price = Number(b.totalPrice || 0).toLocaleString();
+                                const dateVal = filterType === 'createdAt' ? b.createdAt : b.timestamp;
+                                const date = dateVal ? new Date(dateVal).toLocaleDateString('th-TH', { timeZone: 'Asia/Bangkok' }) : '-';
+                                const tag = b.tag ? ` [${b.tag}]` : '';
+                                return `${i + 1}. 🏢 ${shop}${tag} | 💰 ${price} บาท | 📅 ${date}`;
+                            });
+                            const moreCount = report.count - previewBills.length;
+                            billListLines = `\n${billLines.join('\n')}${moreCount > 0 ? `\n<i>...และอีก ${moreCount} รายการ</i>` : ''}`;
+                        }
+                    }
+
                     msg = `<b>🤖 AI Summary</b>${tagMsg}\n` +
                                 `<code>————————————————————————</code>\n` +
                                 `${fuzzyLine}` +
+                                `${explanationLine}` +
                                 `💬 ${aiIntent.summary}\n` +
                                 `💰 <b>ยอดรวม:</b> <code>${report.total.toLocaleString()}</code> บาท\n` +
-                                `📄 <b>จำนวน:</b> <code>${report.count}</code> รายการ\n` +
+                                `📄 <b>จำนวน:</b> <code>${report.count}</code> รายการ` +
+                                `${billListLines}\n` +
                                 `<code>————————————————————————</code>`;
                 } else {
                     // === FULL AI PATH: Only "summary" queries get AI analysis ===
@@ -1200,9 +1464,11 @@ function createBot(botConfig) {
                         if (resolvedTargetLabel) tagMsg += `${tagMsg ? ' ' : ' '} (ร้าน: ${resolvedTargetLabel})`;
                         if (resolvedItemLabel) tagMsg += `${tagMsg ? ' ' : ' '} (รายการ: ${resolvedItemLabel})`;
                         const fuzzyLine = aiIntent.fuzzyMatchNote ? `${aiIntent.fuzzyMatchNote}\n` : '';
+                        const explanationLine = searchMatchExplanation ? `${searchMatchExplanation}\n` : '';
                         msg = `<b>🤖 AI Summary</b>${tagMsg}\n` +
                                     `<code>————————————————————————</code>\n` +
                                     `${fuzzyLine}` +
+                                    `${explanationLine}` +
                                     `💬 ${aiIntent.summary}\n` +
                                     `💰 <b>ยอดรวม:</b> <code>${report.total.toLocaleString()}</code> บาท\n` +
                                     `📄 <b>จำนวน:</b> <code>${report.count}</code> รายการ\n` +

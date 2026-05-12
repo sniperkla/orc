@@ -13,6 +13,19 @@ const QUERY_VERBS = ['ขอ', 'ดู', 'แสดง', 'ค้นหา'];
 const TODAY_PHRASES = ['วันนี้', 'ขอวันนี้', 'รายงานวันนี้'];
 const YESTERDAY_PHRASES = ['เมื่อวาน', 'เมื่อวานนี้'];
 const TEMPORAL_HINTS = ['วันที่', 'วัน', 'เดือน', 'ปี', 'สัปดาห์', 'อาทิตย์', 'ตั้งแต่', 'ระหว่าง', 'ถึง', 'จนถึง', 'ก่อน', 'หลัง', ...TODAY_PHRASES, ...YESTERDAY_PHRASES];
+const SEARCH_FILLER_TERMS = new Set([
+    'ใน', 'นี้', 'ในนี้', 'ตรงนี้', 'อันนี้', 'ใบนี้', 'รายการนี้', 'บิลนี้', 'อัน', 'ตรง', 'นั้น', 'โน้น', 'อันนั้น'
+]);
+const PRICE_LABEL_TERMS  = ['ยอดรวม', 'ยอด', 'ราคารวม', 'ราคา', 'เป็นเงิน', 'เงิน'];
+const PRICE_GT_TERMS     = ['แพงกว่า', 'มากกว่า', 'เกิน', 'สูงกว่า', 'above', 'over'];
+const PRICE_LT_TERMS     = ['ต่ำกว่า', 'น้อยกว่า', 'ไม่เกิน', 'ถูกกว่า', 'under', 'below'];
+const PRICE_APPROX_TERMS = ['ประมาณ', 'ราว', 'ราวๆ', 'ใกล้เคียง', 'ประมาณว่า'];
+const _escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const _numPat = '(\\d[\\d,]*(?:\\.\\d{1,2})?)\\s*(?:บาท)?';
+const PRICE_GT_REGEX = new RegExp(`(?:${PRICE_GT_TERMS.map(_escRe).join('|')})\\s*${_numPat}`);
+const PRICE_LT_REGEX = new RegExp(`(?:${PRICE_LT_TERMS.map(_escRe).join('|')})\\s*${_numPat}`);
+const PRICE_COMPARATIVE_GUARD = new RegExp([...PRICE_GT_TERMS, ...PRICE_LT_TERMS, ...PRICE_APPROX_TERMS].map(_escRe).join('|'));
+const PRICE_EXACT_REGEX = new RegExp(`(?:${PRICE_LABEL_TERMS.map(_escRe).join('|')})?\\s*(\\d[\\d,]*(?:\\.\\d{1,2})?)\\s*บาท`);
 const TAG_ALIASES = {
     SCB: ['ไทยพาณิชย์', 'scb'],
     KBANK: ['กสิกร', 'กสิกรไทย', 'kbank'],
@@ -49,6 +62,51 @@ axiosRetry(axios, {
     retryDelay: axiosRetry.exponentialDelay,
     retryCondition: (error) => axiosRetry.isNetworkOrIdempotentRequestError(error) || error.code === 'ECONNABORTED'
 });
+
+function hasTextAiConfig() {
+    return Boolean(config.textAi?.apiKey && config.textAi?.baseUrl && config.textAi?.model);
+}
+
+async function requestTextAi(messages, options = {}) {
+    if (!hasTextAiConfig()) {
+        throw new Error('Text AI is not configured');
+    }
+
+    const payload = {
+        model: config.textAi.model,
+        messages,
+        temperature: options.temperature ?? 0.1
+    };
+
+    if (options.responseFormat) {
+        payload.response_format = options.responseFormat;
+    }
+
+    const thinkingBudget = options.thinkingBudget ?? config.textAi.thinkingBudget ?? 0;
+    if (thinkingBudget > 0) {
+        payload.thinking = { type: 'enabled', budget_tokens: thinkingBudget };
+        // max_tokens must cover both thinking tokens and the actual output
+        const outputTokens = typeof options.maxTokens === 'number' ? options.maxTokens : 1024;
+        payload.max_tokens = outputTokens + thinkingBudget;
+        payload.temperature = 1; // required by some providers when thinking is on
+    } else if (typeof options.maxTokens === 'number') {
+        payload.max_tokens = options.maxTokens;
+    }
+
+    const response = await axios.post(
+        config.textAi.baseUrl,
+        payload,
+        {
+            timeout: AI_TIMEOUT_MS,
+            headers: {
+                'Authorization': `Bearer ${config.textAi.apiKey}`,
+                'Content-Type': 'application/json'
+            }
+        }
+    );
+
+    return response.data?.choices?.[0]?.message?.content?.trim() || '';
+}
 
 function escapeRegex(value) {
     return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -177,11 +235,24 @@ function getBangkokDateContext() {
     const [year, month, day] = todayStr.split('-').map(Number);
     const todayDate = new Date(Date.UTC(year, month - 1, day));
 
+    const endOfYearStr = formatUtcDate(new Date(Date.UTC(year, 11, 31)));
+
     return {
         bkkNow,
         todayDate,
-        todayStr
+        todayStr,
+        endOfYearStr
     };
+}
+
+// Tiny fallback only when LLM is unavailable; normal flow should rely on LLM output.
+function detectSearchFieldHint(userMessage) {
+    const msg = (userMessage || '').toLowerCase();
+    // Explicit item-search phrases: "มีรายการ", "รายการสินค้า", "สินค้า X", "ที่มี X"
+    if (/มีรายการ|รายการสินค้า|รายการ\s+\S|ที่มีสินค้า|ซื้อสินค้า/.test(msg)) return 'item';
+    // Explicit shop phrases: "ร้าน X", "จากร้าน", "ของร้าน"
+    if (/จากร้าน|ของร้าน|ร้าน\s+\S/.test(msg)) return 'shop';
+    return null;
 }
 
 function inferFilterType(normalizedMessage) {
@@ -253,16 +324,98 @@ function extractSearchTerm(userMessage, knownTags) {
         });
 
     candidate = candidate
-        .replace(/\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?/g, ' ')
+        .replace(/\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?/g, ' ')  // DD/MM/YYYY patterns
+        .replace(/\d{1,2}[/-]\d{2,4}/g, ' ')                    // DD/YYYY or MM/YYYY
         .replace(/\d+\s*วัน(?:ที่)?แล้ว/g, ' ')
         .replace(/[^\p{L}\p{N}\s]/gu, ' ')
         .replace(/\s+/g, ' ')
         .trim();
 
+    // Remove any remaining lone digit tokens (these are date/number fragments, not item names)
+    candidate = candidate.split(' ').filter(tok => !/^\d+$/.test(tok)).join(' ').trim();
+
     if (!candidate || candidate.length < 2) return null;
+
+    const candidateTokens = candidate.split(' ').filter(Boolean);
+    if (candidateTokens.length === 0) return null;
+    if (candidateTokens.every((token) => SEARCH_FILLER_TERMS.has(token))) return null;
+    if (SEARCH_FILLER_TERMS.has(candidate.replace(/\s+/g, ''))) return null;
 
     if (extractKnownTag(candidate, knownTags)) return null;
     return candidate;
+}
+
+function hasTemporalIntent(userMessage) {
+    const normalizedMessage = normalizeMessage(userMessage);
+    return fuzzyIncludesAny(normalizedMessage, TEMPORAL_HINTS, { maxDistance: 2 })
+        || /(\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|20\d{2}|25\d{2}|\d+\s*วัน(?:ที่)?แล้ว)/.test(normalizedMessage)
+        || Boolean(findApproxPhrase(normalizedMessage, THAI_MONTH_LOOKUP.keys(), { maxDistance: 2 }));
+}
+
+function isWeakSearchTerm(searchTerm, knownTags) {
+    if (!searchTerm) return true;
+    const candidate = normalizeMessage(searchTerm);
+    if (!candidate || candidate.length < 2) return true;
+    const tokens = candidate.split(' ').filter(Boolean);
+    if (tokens.length === 0) return true;
+    if (tokens.every((token) => SEARCH_FILLER_TERMS.has(token))) return true;
+    if (SEARCH_FILLER_TERMS.has(candidate.replace(/\s+/g, ''))) return true;
+    if (extractKnownTag(candidate, knownTags)) return true;
+    return false;
+}
+
+function extractExplicitYearRange(userMessage, todayDate) {
+    const normalizedMessage = normalizeMessage(userMessage);
+    const yearMatch = normalizedMessage.match(/(?:^|\s)ปี\s*(20\d{2}|25\d{2}|\d{4})(?!\d)/)
+        || normalizedMessage.match(/(?:^|\s)(20\d{2}|25\d{2})(?!\d)/);
+
+    if (!yearMatch) return null;
+
+    const ceYear = normalizeYear(yearMatch[1], todayDate.getUTCFullYear());
+    if (!ceYear || ceYear < 2000 || ceYear > todayDate.getUTCFullYear() + 5) return null;
+
+    return {
+        startDate: formatUtcDate(new Date(Date.UTC(ceYear, 0, 1))),
+        endDate: formatUtcDate(new Date(Date.UTC(ceYear, 11, 31)))
+    };
+}
+
+// Inclusive terms use $lte (≤); exclusive terms use $lt (<)
+const PRICE_LT_INCLUSIVE_TERMS = ['ไม่เกิน'];  // ≤ (not exceeding)
+const PRICE_LT_EXCLUSIVE_TERMS = PRICE_LT_TERMS.filter(t => !PRICE_LT_INCLUSIVE_TERMS.includes(t)); // < (strictly less)
+
+function extractExactPriceConstraint(userMessage) {
+    const normalizedMessage = normalizeMessage(userMessage);
+    if (PRICE_COMPARATIVE_GUARD.test(normalizedMessage)) return null;
+
+    const priceMatch = normalizedMessage.match(PRICE_EXACT_REGEX);
+    if (!priceMatch) return null;
+
+    const amount = Number(String(priceMatch[1]).replace(/,/g, ''));
+    if (!Number.isFinite(amount)) return null;
+
+    // Exact match: both bounds inclusive (≥ X and ≤ X)
+    return { min_price: amount, min_price_op: 'gte', max_price: amount, max_price_op: 'lte' };
+}
+
+function extractComparativePriceConstraint(userMessage) {
+    const normalizedMessage = normalizeMessage(userMessage);
+    const ltMatch = normalizedMessage.match(PRICE_LT_REGEX);
+    if (ltMatch) {
+        const amount = Number(String(ltMatch[1]).replace(/,/g, ''));
+        if (Number.isFinite(amount)) {
+            // ไม่เกิน = ≤ (inclusive); others like ต่ำกว่า/น้อยกว่า = < (exclusive)
+            const isInclusive = PRICE_LT_INCLUSIVE_TERMS.some(t => normalizedMessage.includes(t));
+            return { min_price: null, max_price: amount, max_price_op: isInclusive ? 'lte' : 'lt' };
+        }
+    }
+    const gtMatch = normalizedMessage.match(PRICE_GT_REGEX);
+    if (gtMatch) {
+        const amount = Number(String(gtMatch[1]).replace(/,/g, ''));
+        // แพงกว่า/มากกว่า/เกิน/สูงกว่า = > (exclusive)
+        if (Number.isFinite(amount)) return { min_price: amount, min_price_op: 'gt', max_price: null };
+    }
+    return null;
 }
 
 function resolveMonthDay(day, monthIndex, yearValue, todayDate) {
@@ -294,6 +447,26 @@ function parseSingleDateFragment(fragment, todayDate, options = {}) {
     const normalizedFragment = normalizeMessage(fragment);
     const todayStr = formatUtcDate(todayDate);
     const looseDateLabelPattern = '(?:วันที่|วันที|วันทิ)';
+
+    // Handle DD/MMYYYY — Buddhist year concatenated without a separator (e.g. "15/082569")
+    const concatBEMatch = normalizedFragment.match(new RegExp(`(?:${looseDateLabelPattern}\\s*)?(\\d{1,2})[\\/\\-](\\d{2})(\\d{4})\\b`));
+    if (concatBEMatch) {
+        const day = Number(concatBEMatch[1]);
+        const monthIndex = Number(concatBEMatch[2]) - 1;
+        const candidate = resolveMonthDay(day, monthIndex, concatBEMatch[3], todayDate);
+        if (candidate) return formatUtcDate(candidate);
+    }
+
+    // Handle "วันที่ D M" — space-separated numeric day and month (e.g. "วันที่ 18 5")
+    const spaceDayMonthMatch = normalizedFragment.match(new RegExp(`${looseDateLabelPattern}\\s*(\\d{1,2})\\s+(\\d{1,2})(?:\\s+(\\d{2,4}))?`));
+    if (spaceDayMonthMatch) {
+        const day = Number(spaceDayMonthMatch[1]);
+        const monthIndex = Number(spaceDayMonthMatch[2]) - 1;
+        if (monthIndex >= 0 && monthIndex <= 11) {
+            const candidate = resolveMonthDay(day, monthIndex, spaceDayMonthMatch[3], todayDate);
+            if (candidate) return formatUtcDate(candidate);
+        }
+    }
 
     const numericDateMatch = normalizedFragment.match(new RegExp(`(?:${looseDateLabelPattern}\\s*)?(\\d{1,2})[\\/-](\\d{1,2})(?:[\\/-](\\d{2,4}))?`));
     if (numericDateMatch) {
@@ -375,7 +548,12 @@ function createDateRange(startDate, endDate) {
 
 function inferDateRange(normalizedMessage, todayDate) {
     const todayStr = formatUtcDate(todayDate);
+    const endOfYearStr = formatUtcDate(new Date(Date.UTC(todayDate.getUTCFullYear(), 11, 31)));
 
+    // "All bills" queries — span full history to end-of-year so future-dated bills are included
+    if (fuzzyIncludesAny(normalizedMessage, ['ทั้งหมด', 'ทุกใบ', 'ทุกรายการ'], { maxDistance: 1 })) {
+        return { startDate: BILL_HISTORY_START, endDate: endOfYearStr };
+    }
     const explicitRangeMatch = normalizedMessage.match(/(?:ตั้งแต่|ระหว่าง)\s*(.+?)\s*(?:ถึง|จนถึง)\s*(.+)/);
     if (explicitRangeMatch) {
         const startDate = parseSingleDateFragment(explicitRangeMatch[1], todayDate, { allowBareDay: true });
@@ -426,9 +604,10 @@ function inferDateRange(normalizedMessage, todayDate) {
     }
 
     if (hasApproxPhrase(normalizedMessage, 'เดือนนี้', { maxDistance: 2 })) {
+        const lastDay = new Date(Date.UTC(todayDate.getUTCFullYear(), todayDate.getUTCMonth() + 1, 0)).getUTCDate();
         return {
             startDate: formatUtcDate(new Date(Date.UTC(todayDate.getUTCFullYear(), todayDate.getUTCMonth(), 1))),
-            endDate: todayStr
+            endDate: formatUtcDate(new Date(Date.UTC(todayDate.getUTCFullYear(), todayDate.getUTCMonth(), lastDay)))
         };
     }
 
@@ -441,7 +620,7 @@ function inferDateRange(normalizedMessage, todayDate) {
     if (fuzzyIncludesAny(normalizedMessage, ['รายปี', 'ปีนี้'], { maxDistance: 1 })) {
         return {
             startDate: formatUtcDate(new Date(Date.UTC(todayDate.getUTCFullYear(), 0, 1))),
-            endDate: todayStr
+            endDate: formatUtcDate(new Date(Date.UTC(todayDate.getUTCFullYear(), 11, 31)))
         };
     }
 
@@ -453,7 +632,20 @@ function inferDateRange(normalizedMessage, todayDate) {
         };
     }
 
-    const singleDate = parseSingleDateFragment(normalizedMessage, todayDate);
+    // Try to parse the whole message as a single date (e.g. "18/5/2569", "3 พฤษภา")
+    const singleDate = parseSingleDateFragment(normalizedMessage, todayDate, { allowBareDay: false });
+
+    // Year-only query: e.g. "2026" (CE) or "2569" (BE) — convert BE→CE via normalizeYear
+    const yearOnlyMatch = normalizedMessage.match(/\b(20\d{2}|25\d{2}|\d{4})\b/);
+    if (yearOnlyMatch) {
+        const ceYear = normalizeYear(yearOnlyMatch[1], todayDate.getUTCFullYear());
+        if (ceYear && ceYear >= 2000 && ceYear <= todayDate.getUTCFullYear() + 5) {
+            return {
+                startDate: formatUtcDate(new Date(Date.UTC(ceYear, 0, 1))),
+                endDate: formatUtcDate(new Date(Date.UTC(ceYear, 11, 31)))
+            };
+        }
+    }
     if (singleDate) {
         return { startDate: singleDate, endDate: singleDate };
     }
@@ -492,7 +684,7 @@ function buildIntentSummary(userMessage, intent, todayStr) {
     let rangeLabel = `ช่วง ${intent.startDate} ถึง ${intent.endDate}`;
     if (intent.startDate === intent.endDate) {
         rangeLabel = `วันที่ ${intent.startDate}`;
-    } else if (intent.startDate === BILL_HISTORY_START && intent.endDate === todayStr) {
+    } else if (intent.startDate === BILL_HISTORY_START && intent.endDate >= todayStr) {
         rangeLabel = 'ทั้งหมด';
     }
 
@@ -500,61 +692,88 @@ function buildIntentSummary(userMessage, intent, todayStr) {
     return parts.join(' ');
 }
 
-function buildDeterministicIntent(userMessage, knownTags, context) {
+function inferQueryType(userMessage) {
     const normalizedMessage = normalizeMessage(userMessage);
-    const filterType = inferFilterType(normalizedMessage);
-    const tag = extractKnownTag(userMessage, knownTags);
-    const searchTerm = !tag ? extractSearchTerm(userMessage, knownTags) : null;
-    const dateRange = inferDateRange(normalizedMessage, context.todayDate);
-    const isSummaryQuery = fuzzyIncludesAny(normalizedMessage, SUMMARY_KEYWORDS, { maxDistance: 1 });
-    const hasBillWord = fuzzyIncludesAny(normalizedMessage, BILL_KEYWORDS, { maxDistance: 1 });
-    const hasQueryVerb = fuzzyIncludesAny(normalizedMessage, QUERY_VERBS, { maxDistance: 1 });
-    const hasTemporalHint = fuzzyIncludesAny(normalizedMessage, TEMPORAL_HINTS, { maxDistance: 2 })
-        || /(\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d+)/.test(normalizedMessage)
-        || findApproxPhrase(normalizedMessage, THAI_MONTH_LOOKUP.keys(), { maxDistance: 2 });
-    const isViewQuery = (hasQueryVerb && (hasBillWord || !isSummaryQuery))
-        || (hasBillWord && Boolean(dateRange))
+    if (/(แพงที่สุด|ถูกที่สุด)/.test(normalizedMessage)) return 'sort';
+    if (fuzzyIncludesAny(normalizedMessage, SUMMARY_KEYWORDS, { maxDistance: 1 })) return 'summary';
+    if (
+        fuzzyIncludesAny(normalizedMessage, QUERY_VERBS, { maxDistance: 1 })
+        || fuzzyIncludesAny(normalizedMessage, BILL_KEYWORDS, { maxDistance: 1 })
         || hasApproxPhrase(normalizedMessage, 'ขอดูบิล', { maxDistance: 2 })
         || hasApproxPhrase(normalizedMessage, 'ดูบิล', { maxDistance: 1 })
         || normalizedMessage.includes('ทั้งหมด')
-        || normalizedMessage.includes('ประวัติ');
+        || normalizedMessage.includes('ประวัติ')
+    ) {
+        return 'view';
+    }
+    return null;
+}
 
-    if (!isSummaryQuery && !isViewQuery && !(filterType === 'createdAt' && Boolean(dateRange))) {
+function buildDefaultDateRange(queryType, context, normalizedMessage = '') {
+    if (queryType === 'view') {
+        return { startDate: BILL_HISTORY_START, endDate: context.endOfYearStr };
+    }
+
+    if (queryType === 'summary' || queryType === 'sort') {
+        if (fuzzyIncludesAny(normalizedMessage, ['ทั้งหมด', 'ทุกใบ', 'ทุกรายการ'], { maxDistance: 1 })) {
+            return { startDate: BILL_HISTORY_START, endDate: context.endOfYearStr };
+        }
+        return { startDate: context.todayStr, endDate: context.todayStr };
+    }
+
+    return { startDate: context.todayStr, endDate: context.todayStr };
+}
+
+function buildFallbackIntent(userMessage, knownTags, context) {
+    const normalizedMessage = normalizeMessage(userMessage);
+    const filterType = inferFilterType(normalizedMessage);
+    const queryType = inferQueryType(userMessage);
+    const tag = extractKnownTag(userMessage, knownTags);
+    const searchTerm = !tag ? extractSearchTerm(userMessage, knownTags) : null;
+    const dateRange = inferDateRange(normalizedMessage, context.todayDate);
+    const hasTemporalHint = fuzzyIncludesAny(normalizedMessage, TEMPORAL_HINTS, { maxDistance: 2 })
+        || /(\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d+)/.test(normalizedMessage)
+        || findApproxPhrase(normalizedMessage, THAI_MONTH_LOOKUP.keys(), { maxDistance: 2 });
+
+    if (!queryType && !(filterType === 'createdAt' && Boolean(dateRange)) && !tag && !searchTerm) {
         return null;
     }
 
+    const defaultRange = buildDefaultDateRange(queryType || 'view', context, normalizedMessage);
+
     const intent = {
-        startDate: context.todayStr,
-        endDate: context.todayStr,
+        startDate: defaultRange.startDate,
+        endDate: defaultRange.endDate,
         tag,
         search_term: searchTerm,
+        search_field: detectSearchFieldHint(userMessage),
         filter_type: filterType,
         min_price: null,
         max_price: null,
         sort_by_price: null,
+        query_type: queryType || (filterType === 'createdAt' ? 'view' : null),
         summary: ''
     };
 
     if (dateRange) {
         intent.startDate = dateRange.startDate;
         intent.endDate = dateRange.endDate;
-    } else if (isViewQuery) {
-        // If they specify a date-like hint (like 'วันที่') but our parser failed to get a range, 
-        // we shouldn't default to "ALL history" as it's probably a specific date they want.
+    } else if (intent.query_type === 'view') {
         if (hasTemporalHint && !normalizedMessage.includes('ทั้งหมด') && !hasApproxPhrase(normalizedMessage, 'ขอดูบิล', { maxDistance: 1 }) && !hasApproxPhrase(normalizedMessage, 'ดูบิล', { maxDistance: 1 })) {
             return null;
         }
-        intent.startDate = BILL_HISTORY_START;
-        intent.endDate = context.todayStr;
-    } else if (isSummaryQuery && hasTemporalHint) {
+    } else if (intent.query_type === 'summary' && hasTemporalHint) {
         return null;
     }
+
+    if (!intent.query_type) return null;
 
     intent.summary = buildIntentSummary(userMessage, intent, context.todayStr);
     return intent;
 }
 
-function sanitizeIntent(intent, userMessage, knownTags, context) {
+function sanitizeIntent(intent, userMessage, knownTags, context, options = {}) {
+    const useHeuristicRecovery = options.useHeuristicRecovery === true;
     const safeIntent = { ...intent };
     const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
     const validateDate = (dateStr) => {
@@ -563,10 +782,19 @@ function sanitizeIntent(intent, userMessage, knownTags, context) {
         return date instanceof Date && !isNaN(date);
     };
 
+    const normalizedMessage = normalizeMessage(userMessage);
+    safeIntent.query_type = ['view', 'summary', 'sort'].includes(intent.query_type)
+        ? intent.query_type
+        : (useHeuristicRecovery ? inferQueryType(userMessage) : null);
+    const defaultRange = buildDefaultDateRange(safeIntent.query_type || 'view', context, normalizedMessage);
+
+    const hasExplicitDateMention = /วันท(?:ี่|ี|ิ)\s*\d{1,2}/.test(normalizedMessage);
+    const hasTodayPhrase = !hasExplicitDateMention && fuzzyIncludesAny(userMessage, TODAY_PHRASES, { maxDistance: 1 });
+
     if (!validateDate(safeIntent.startDate) || !validateDate(safeIntent.endDate)) {
-        logger.warn('[AI] Invalid date format in intent, falling back to today');
-        safeIntent.startDate = context.todayStr;
-        safeIntent.endDate = context.todayStr;
+        logger.warn('[AI] Invalid date format in intent, applying query defaults');
+        safeIntent.startDate = defaultRange.startDate;
+        safeIntent.endDate = defaultRange.endDate;
     }
 
     if (safeIntent.startDate > safeIntent.endDate) {
@@ -576,42 +804,101 @@ function sanitizeIntent(intent, userMessage, knownTags, context) {
         safeIntent.endDate = temp;
     }
 
-    const normalizedMessage = normalizeMessage(userMessage);
-    const hasExplicitDateMention = /วันท(?:ี่|ี|ิ)\s*\d{1,2}/.test(normalizedMessage);
-    const hasTodayPhrase = !hasExplicitDateMention && fuzzyIncludesAny(userMessage, TODAY_PHRASES, { maxDistance: 1 });
-    if (hasTodayPhrase && (safeIntent.startDate !== context.todayStr || safeIntent.endDate !== context.todayStr)) {
+    if (useHeuristicRecovery && hasTodayPhrase && (safeIntent.startDate !== context.todayStr || safeIntent.endDate !== context.todayStr)) {
         if (!userMessage.includes('ที่แล้ว') && !userMessage.includes('ก่อน')) {
             safeIntent.startDate = context.todayStr;
             safeIntent.endDate = context.todayStr;
         }
     }
 
-    if (safeIntent.endDate > context.todayStr) {
-        logger.warn('[AI] endDate in future, clamping to today');
+    const oneYearAhead = formatUtcDate(new Date(Date.UTC(
+        context.todayDate.getUTCFullYear() + 1,
+        context.todayDate.getUTCMonth(),
+        context.todayDate.getUTCDate()
+    )));
+    if (safeIntent.endDate > oneYearAhead) {
+        logger.warn('[AI] endDate too far in future, clamping');
         safeIntent.endDate = context.todayStr;
     }
-    if (safeIntent.startDate > context.todayStr) {
+    if (safeIntent.startDate > oneYearAhead) {
         safeIntent.startDate = context.todayStr;
     }
 
-    const explicitTag = extractKnownTag(userMessage, knownTags);
+    const explicitTag = useHeuristicRecovery ? extractKnownTag(userMessage, knownTags) : null;
     if (typeof safeIntent.tag === 'string' && safeIntent.tag.trim()) {
         safeIntent.tag = safeIntent.tag.trim().toUpperCase();
     } else {
         safeIntent.tag = explicitTag;
     }
     if (!safeIntent.tag) {
-        if (!safeIntent.search_term) {
+        if (!safeIntent.search_term && useHeuristicRecovery) {
             safeIntent.search_term = extractSearchTerm(userMessage, knownTags);
+        }
+        if (safeIntent.search_term && /^[\d\s/\-]+$/.test(safeIntent.search_term.trim())) {
+            safeIntent.search_term = null;
+        }
+        if (useHeuristicRecovery && isWeakSearchTerm(safeIntent.search_term, knownTags)) {
+            safeIntent.search_term = null;
+            if (!['shop', 'item'].includes(safeIntent.search_field)) {
+                safeIntent.search_field = null;
+            }
         }
     } else {
         safeIntent.search_term = null;
     }
 
-    safeIntent.filter_type = inferFilterType(normalizeMessage(userMessage));
+    safeIntent.filter_type = ['timestamp', 'createdAt'].includes(intent.filter_type)
+        ? intent.filter_type
+        : (useHeuristicRecovery ? inferFilterType(normalizeMessage(userMessage)) : 'timestamp');
+    safeIntent.resolved_entity_type = ['tag', 'shop'].includes(intent.resolved_entity_type) ? intent.resolved_entity_type : null;
+    safeIntent.search_field = ['shop', 'item'].includes(intent.search_field)
+        ? intent.search_field
+        : (useHeuristicRecovery ? detectSearchFieldHint(userMessage) : null);
+    if (!safeIntent.search_field && safeIntent.resolved_entity_type === 'shop') {
+        safeIntent.search_field = 'shop';
+    }
+    safeIntent.resolved_entity_value = typeof intent.resolved_entity_value === 'string' && intent.resolved_entity_value.trim()
+        ? intent.resolved_entity_value.trim()
+        : null;
     safeIntent.min_price = typeof intent.min_price === 'number' ? intent.min_price : null;
     safeIntent.max_price = typeof intent.max_price === 'number' ? intent.max_price : null;
+    safeIntent.min_price_op = ['gt', 'gte'].includes(intent.min_price_op) ? intent.min_price_op : 'gte';
+    safeIntent.max_price_op = ['lt', 'lte'].includes(intent.max_price_op) ? intent.max_price_op : 'lte';
     safeIntent.sort_by_price = ['asc', 'desc'].includes(intent.sort_by_price) ? intent.sort_by_price : null;
+
+    const explicitYearRange = extractExplicitYearRange(userMessage, context.todayDate);
+    if (explicitYearRange) {
+        safeIntent.startDate = explicitYearRange.startDate;
+        safeIntent.endDate = explicitYearRange.endDate;
+    }
+
+    const exactPriceConstraint = extractExactPriceConstraint(userMessage);
+    if (exactPriceConstraint) {
+        safeIntent.min_price = exactPriceConstraint.min_price;
+        safeIntent.min_price_op = exactPriceConstraint.min_price_op ?? 'gte';
+        safeIntent.max_price = exactPriceConstraint.max_price;
+        safeIntent.max_price_op = exactPriceConstraint.max_price_op ?? 'lte';
+    }
+
+    const comparativePriceConstraint = extractComparativePriceConstraint(userMessage);
+    if (comparativePriceConstraint && !exactPriceConstraint) {
+        if (comparativePriceConstraint.min_price !== null) {
+            safeIntent.min_price = comparativePriceConstraint.min_price;
+            safeIntent.min_price_op = comparativePriceConstraint.min_price_op ?? 'gt';
+        }
+        if (comparativePriceConstraint.max_price !== null) {
+            safeIntent.max_price = comparativePriceConstraint.max_price;
+            safeIntent.max_price_op = comparativePriceConstraint.max_price_op ?? 'lt';
+        }
+    }
+
+    // When only a price filter is present with no temporal intent, widen to full history
+    const hasPriceConstraint = safeIntent.min_price !== null || safeIntent.max_price !== null || safeIntent.sort_by_price;
+    const hasTemporalHintInMsg = hasTemporalIntent(userMessage);
+    if (hasPriceConstraint && !hasTemporalHintInMsg && !safeIntent.tag && !safeIntent.search_term) {
+        safeIntent.startDate = BILL_HISTORY_START;
+        safeIntent.endDate = context.endOfYearStr;
+    }
 
     if (!safeIntent.summary) {
         safeIntent.summary = buildIntentSummary(userMessage, safeIntent, context.todayStr);
@@ -647,7 +934,7 @@ async function getIntentMemory(botName) {
 }
 
 async function resolveSearchTermWithAI(userMessage, intent, memory, context) {
-    if (!config.groqApiKey || !intent?.search_term) return null;
+    if (!hasTextAiConfig() || !intent?.search_term) return null;
 
     const shopList = memory.shopNames.slice(0, 80);
     const tagList = memory.knownTags.slice(0, 40);
@@ -670,11 +957,14 @@ Rules:
 - Prefer semantic understanding over exact spelling.
 - If the user likely means a known tag, return type "tag".
 - If the user likely means a known shop/store, return type "shop".
+- If the user is searching by product/line item, set search_field to "item".
+- If the user is searching by shop/store, set search_field to "shop".
 - If confidence is not strong enough, do not guess. Ask for clarification with up to 3 likely suggestions.
 - Never fall back to "all bills" when the user clearly named a place/category but the match is unclear.
 
 Return JSON only:
 {
+    "search_field": "shop|item|null",
   "resolved_entity_type": "tag|shop|null",
   "resolved_entity_value": "string|null",
   "needs_clarification": boolean,
@@ -693,24 +983,13 @@ Return JSON only:
     });
 
     try {
-        const response = await axios.post(
-            'https://api.groq.com/openai/v1/chat/completions',
-            {
-                model: 'llama-3.3-70b-versatile',
-                messages: [
-                    { role: 'system', content: systemPrompt },
-                    { role: 'user', content: userPrompt }
-                ],
-                temperature: 0.1,
-                response_format: { type: 'json_object' }
-            },
-            {
-                timeout: AI_TIMEOUT_MS,
-                headers: { 'Authorization': `Bearer ${config.groqApiKey}`, 'Content-Type': 'application/json' }
-            }
-        );
+        const content = await requestTextAi([
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt }
+        ], { responseFormat: { type: 'json_object' }, temperature: 0.1 });
 
-        const parsed = JSON.parse(response.data.choices[0].message.content);
+        const parsed = JSON.parse(content);
+        const searchField = ['shop', 'item'].includes(parsed?.search_field) ? parsed.search_field : null;
         const resolvedType = ['tag', 'shop'].includes(parsed?.resolved_entity_type) ? parsed.resolved_entity_type : null;
         const resolvedValue = typeof parsed?.resolved_entity_value === 'string' && parsed.resolved_entity_value.trim()
             ? parsed.resolved_entity_value.trim()
@@ -726,6 +1005,7 @@ Return JSON only:
             : [];
 
         return {
+            search_field: searchField,
             resolved_entity_type: resolvedType,
             resolved_entity_value: resolvedValue,
             needs_clarification: Boolean(parsed?.needs_clarification) || (!resolvedType && suggestions.length > 0),
@@ -742,11 +1022,10 @@ async function parseUserIntent(userMessage, options = {}) {
     const context = getBangkokDateContext();
     const memory = await getIntentMemory(options.botName);
     const knownTags = memory.knownTags;
-    const deterministicIntent = buildDeterministicIntent(userMessage, knownTags, context);
     
     let safeIntent = null;
 
-    if (config.groqApiKey) {
+    if (hasTextAiConfig()) {
         const tagContext = knownTags.length > 0 ? `Known Tags: ${knownTags.join(', ')}.` : "";
         const shopContext = memory.shopNames.length > 0 ? `Known Shops: ${memory.shopNames.slice(0, 50).join(', ')}.` : "";
         
@@ -763,59 +1042,80 @@ REF DATES: yesterday=${yesterdayStr}, 3d_ago=${threeDaysAgoStr}, last_mo=${lastM
 
 RULES:
 1. Use Today=${context.todayStr} for all date math. Output YYYY-MM-DD only.
-2. Thai time: วันนี้=${context.todayStr}, เมื่อวาน=${yesterdayStr}, "X วันที่แล้ว"=Today-X, สัปดาห์ที่แล้ว=Today-7, เดือนที่แล้ว=prev month.
+2. Thai time: วันนี้=${context.todayStr}, เมื่อวาน=${yesterdayStr}, "X วันที่แล้ว"=Today-X, สัปดาห์นี้=Mon–today, สัปดาห์ที่แล้ว=last Mon–Sun, เดือนนี้=${thisMonthStartStr}~end-of-month, เดือนที่แล้ว=${lastMonthStartStr}~${lastMonthEndStr}, ปีนี้=this year Jan1–Dec31, ปีที่แล้ว=last year Jan1–Dec31.
 3. tag=null unless user names a specific Known Tag/bank. "ยอดรวมวันนี้"→tag:null. "ยอดSCBวันนี้"→tag:"SCB".
-4. filter_type: "timestamp"=bill date. "createdAt" ONLY if user says "ที่บันทึก/วันที่บันทึก".
-5. No date specified + "ดูบิล/ทั้งหมด/ประวัติ/มีกี่บิล"→startDate="${BILL_HISTORY_START}",endDate="${context.todayStr}". "สรุปยอด" no date→today only (unless "ทั้งหมด").
-6. "วันที่30เมษา"→2026-04-30. "วันที่2"→most recent day 2. 
-7. search_term: Extract ONLY proper nouns (shop/item names). NEVER put สูงสุด/เยอะที่สุด/แพงที่สุด/ถูกที่สุด/ทั้งหมด/ทุกใบ/ล่าสุด in search_term. Typos→null.
-8. Price: "แพงกว่าX"→min_price=X. "น้อยกว่าX"→max_price=X. "แพงที่สุด"→sort_by_price:"desc". "ถูกที่สุด"→sort_by_price:"asc". These are NOT search_term.
-9. Resolve search: If matches Known Tag→set tag directly, search_term=null. If matches Known Shop→resolved_entity_type:"shop", resolved_entity_value=exact name, search_term=null. Otherwise→search_term for fuzzy.
-10. query_type: "view"=ขอดู/ดูบิล. "summary"=สรุป/ยอดรวม/วิเคราะห์. "sort"=แพงที่สุด/ถูกที่สุด.
+4. filter_type: "timestamp"=bill date (default). "createdAt" ONLY if user says "ที่บันทึก/วันที่บันทึก".
+5. Date range defaults:
+   - "ดูบิล/ทั้งหมด/ประวัติ/มีกี่บิล" with no date → startDate="${BILL_HISTORY_START}", endDate="${context.endOfYearStr}".
+   - "สรุปยอด/ยอดรวม" with no date → today only, UNLESS "ทั้งหมด" is present.
+   - Price-only query (has min_price or max_price, no date mentioned) → startDate="${BILL_HISTORY_START}", endDate="${context.endOfYearStr}".
+   - NEVER infer date from demonstrative words: "ในนี้","อันนี้","ใบนี้","ตรงนี้" — these are NOT dates.
+6. BE↔CE years: Thai users write BE (พ.ศ.) or CE (ค.ศ.). If year ≥ 2400, subtract 543 to get CE. Examples: "ปี2566"→CE2023, "ปี2569"→CE2026, "2026"→CE2026. A year-only query means full year Jan 1–Dec 31 of that CE year. Format: "DD/MMYYYY" where year≥2400 → subtract 543. "วันที่ D M"→day=D, month=M. Numbers after วันที่// are ALWAYS date parts, never search_term.
+7. search_term: Proper nouns only (shop/item names). NEVER include: dates, numbers, price words, superlatives (แพงที่สุด/ถูกที่สุด/เยอะที่สุด), ทั้งหมด/ทุกใบ/ล่าสุด, demonstratives (ในนี้/อันนี้/ใบนี้/ตรงนี้). Pure digit strings → null.
+8. Price operators — set both value AND operator:
+   - "มากกว่าX"/"แพงกว่าX"/"เกินX"/"สูงกว่าX" → min_price=X, min_price_op="gt", max_price=null
+   - "น้อยกว่าX"/"ต่ำกว่าX"/"ถูกกว่าX" → max_price=X, max_price_op="lt", min_price=null
+   - "ไม่เกินX" → max_price=X, max_price_op="lte", min_price=null
+   - Exact: "ยอดรวม Xบาท"/"บิล Xบาท" → min_price=X, min_price_op="gte", max_price=X, max_price_op="lte"
+   - "แพงที่สุด" → sort_by_price="desc". "ถูกที่สุด" → sort_by_price="asc"
+   - Price values are numbers, NOT search_term.
+9. Resolve search: Known Tag match → tag=that tag, search_term=null. Known Shop match → resolved_entity_type="shop", resolved_entity_value=exact name, search_term=null. Otherwise → search_term for fuzzy search.
+10. query_type: "view"=ขอดู/ดูบิล/ดูรายการ. "summary"=สรุป/ยอดรวม/วิเคราะห์. "sort"=แพงที่สุด/ถูกที่สุด.
+11. search_field: "shop"=ร้าน/จากร้าน/ของร้าน. "item"=มีรายการ/รายการสินค้า/สินค้า/ที่มี. null=ambiguous.
 
 JSON only:
-{"startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","tag":"str|null","search_term":"str|null","resolved_entity_type":"tag|shop|null","resolved_entity_value":"str|null","filter_type":"timestamp|createdAt","min_price":"num|null","max_price":"num|null","sort_by_price":"asc|desc|null","query_type":"view|summary|sort","summary":"Short Thai summary"}`;
+{"startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD","tag":"str|null","search_term":"str|null","search_field":"shop|item|null","resolved_entity_type":"tag|shop|null","resolved_entity_value":"str|null","filter_type":"timestamp|createdAt","min_price":"num|null","min_price_op":"gt|gte|null","max_price":"num|null","max_price_op":"lt|lte|null","sort_by_price":"asc|desc|null","query_type":"view|summary|sort","summary":"Short Thai summary"}`;
 
     try {
-        const response = await axios.post(
-            'https://api.groq.com/openai/v1/chat/completions',
-            {
-                model: 'llama-3.3-70b-versatile',
-                messages: [
-                    { role: 'system', content: systemPrompt },
-                    { role: 'user', content: userMessage }
-                ],
-                temperature: 0.1,
-                response_format: { type: "json_object" }
-            },
-            {
-                timeout: AI_TIMEOUT_MS,
-                headers: { 'Authorization': `Bearer ${config.groqApiKey}`, 'Content-Type': 'application/json' },
+        const content = await requestTextAi([
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userMessage }
+        ], { responseFormat: { type: 'json_object' }, temperature: 0.1 });
+
+        const parsedResponse = JSON.parse(content);
+
+        safeIntent = sanitizeIntent(parsedResponse, userMessage, knownTags, context, { useHeuristicRecovery: false });
+        if (
+            safeIntent
+            && safeIntent.search_term
+            && !safeIntent.tag
+            && (!safeIntent.resolved_entity_type || !safeIntent.search_field)
+        ) {
+            const resolvedEntity = await resolveSearchTermWithAI(userMessage, safeIntent, memory, context);
+            if (resolvedEntity) {
+                if (!safeIntent.search_field && resolvedEntity.search_field) {
+                    safeIntent.search_field = resolvedEntity.search_field;
+                }
+                safeIntent.resolved_entity_type = resolvedEntity.resolved_entity_type;
+                safeIntent.resolved_entity_value = resolvedEntity.resolved_entity_value;
+                safeIntent.entity_suggestions = resolvedEntity.suggestions || [];
             }
-        );
-
-        const parsedResponse = JSON.parse(response.data.choices[0].message.content);
-
-        safeIntent = sanitizeIntent(parsedResponse, userMessage, knownTags, context);
-        // Search term resolution is now done inside the intent prompt (no separate API call)
+        }
         return safeIntent;
     } catch (err) {
-        logger.error(`[AI] Intent parsing failed, falling back to deterministic: ${err.response?.data?.error?.message || err.message}`);
+        logger.error(`[AI] Intent parsing failed, falling back to minimal parser: ${err.response?.data?.error?.message || err.message}`);
     }
     }
 
-    return deterministicIntent ? sanitizeIntent(deterministicIntent, userMessage, knownTags, context) : null;
+    const fallbackIntent = buildFallbackIntent(userMessage, knownTags, context);
+    return fallbackIntent ? sanitizeIntent(fallbackIntent, userMessage, knownTags, context, { useHeuristicRecovery: true }) : null;
 }
 
 function looksLikeFinancialQuery(text) {
     if (!text) return false;
     const trimmed = text.trim();
     if (!trimmed || trimmed.startsWith('/')) return false;
-    return true; // Send everything to AI if it's not a command
+    // Reject pure emoji-only strings (unhandled menu button clicks that leaked through)
+    const stripped = trimmed
+        .replace(/[\u{1F000}-\u{1FFFF}\u{2600}-\u{27FF}\u{2B00}-\u{2BFF}\u{1F300}-\u{1F9FF}]/gu, '')
+        .replace(/[\uFFFD\uFE00-\uFE0F\u200B-\u200D\uFEFF]/g, '')
+        .trim();
+    if (!stripped) return false;
+    return true;
 }
 
 async function generateFinancialInsights(userMessage, bills, breakdown, totalCount, totalAmount) {
-    if (!config.groqApiKey) return null;
+    if (!hasTextAiConfig()) return null;
 
     // Send only essential fields, limit to 30 bills to save tokens
     const mappedBills = bills.slice(0, 30).map(b => ({
@@ -832,23 +1132,10 @@ Bills(top30): ${JSON.stringify(mappedBills)}
 Answer in Thai. Be concise. Use bold/**/ and emojis. No JSON. Name specific shops/prices when relevant.`;
 
     try {
-        const response = await axios.post(
-            'https://api.groq.com/openai/v1/chat/completions',
-            {
-                model: 'llama-3.3-70b-versatile',
-                messages: [
-                    { role: 'system', content: systemPrompt },
-                    { role: 'user', content: userMessage }
-                ],
-                temperature: 0.2,
-                max_tokens: 300
-            },
-            {
-                timeout: AI_TIMEOUT_MS,
-                headers: { 'Authorization': `Bearer ${config.groqApiKey}`, 'Content-Type': 'application/json' },
-            }
-        );
-        return response.data.choices[0].message.content.trim();
+        return await requestTextAi([
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userMessage }
+        ], { temperature: 0.2, maxTokens: 300 });
     } catch (err) {
         logger.error('[AI] Insight generation failed: %s', err.message);
         return null;

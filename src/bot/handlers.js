@@ -11,7 +11,7 @@ const ocr = require('../ocr');
 const logger = require('../logger');
 const Bill = require('../models/Bill');
 const { parseUserIntent } = require('../ai');
-const { getReport, sendBillProofs } = require('../reports');
+const { getReport, sendBillProofs, getBillPhotoSources } = require('../reports');
 const { mainMenu, confirmKeyboard, cancelMenu } = require('./menus');
 const tracker = require('../utils/tracker');
 const { clearKnownTagsCache, getKnownTags } = require('../utils/tag-cache');
@@ -19,6 +19,7 @@ const { applyCorrections } = require('../utils/corrections');
 const OCR_TARGET_MAX_DIMENSION = 1280;
 const DATE_INPUT_EXAMPLE = '08/05/2026 หรือ 08/05/2026 14:30';
 const GENERIC_BANK_TAGS = new Set(['SCB', 'KBANK', 'KRUNGTHAI', 'BBL', 'TTB', 'UOB']);
+const MEDIA_GROUP_SETTLE_MS = config.mediaGroupSettleMs || 1200;
 
 function normalizeReviewField(fieldName) {
     const field = String(fieldName || '').trim().toLowerCase();
@@ -232,12 +233,9 @@ function hasMeaningfulValue(value) {
     return Boolean(text && !['null', 'n/a', 'na', 'unknown', 'other', '-'].includes(text));
 }
 
-function shouldRejectNonReceipt(data, parsedDate) {
-    if (!data || data.is_receipt_like === false) {
-        return {
-            reject: true,
-            reason: data?.rejection_reason || 'ภาพนี้ดูไม่ใช่บิลหรือสลิปที่ระบบรองรับ'
-        };
+function shouldRejectNonReceipt(data, parsedDate, isMultiPage = false) {
+    if (!data) {
+        return { reject: true, reason: 'ภาพนี้ดูไม่ใช่บิลหรือสลิปที่ระบบรองรับ' };
     }
 
     const billType = String(data?.bill_type || '').trim().toLowerCase();
@@ -245,8 +243,22 @@ function shouldRejectNonReceipt(data, parsedDate) {
     const hasDate = Boolean(parsedDate);
     const hasShop = hasMeaningfulValue(data?.shop);
     const hasItems = hasMeaningfulValue(data?.items);
+    const hasAnyFinancialContent = hasPrice || hasDate || hasShop || hasItems;
 
-    if (billType === 'other' && !hasPrice && !hasDate && !hasShop && !hasItems) {
+    // For multi-page groups: the first page alone may look "not receipt-like" (no total yet).
+    // Only reject if there is truly zero financial content across all pages.
+    if (data.is_receipt_like === false) {
+        if (isMultiPage && hasAnyFinancialContent) {
+            // Partial page — don't reject, the other pages supply the missing context
+            return { reject: false, reason: '' };
+        }
+        return {
+            reject: true,
+            reason: data?.rejection_reason || 'ภาพนี้ดูไม่ใช่บิลหรือสลิปที่ระบบรองรับ'
+        };
+    }
+
+    if (billType === 'other' && !hasAnyFinancialContent) {
         return {
             reject: true,
             reason: 'ภาพนี้ไม่เหมือนบิลหรือสลิป จึงยังไม่รับบันทึกครับ'
@@ -402,7 +414,7 @@ async function handlePhoto(ctx, name, userStates, mediaGroups) {
 
                         const date = parseDate(data.date);
                         const reviewedData = markSuspiciousDateForReview(data, date);
-                        const rejection = shouldRejectNonReceipt(data, date);
+                        const rejection = shouldRejectNonReceipt(data, date, isMultiPage);
                         if (rejection.reject) {
                             logger.warn('[MediaGroup] Rejected group [%s]: %s', indices.join(','), rejection.reason);
                             return { rejected: true };
@@ -483,7 +495,7 @@ async function handlePhoto(ctx, name, userStates, mediaGroups) {
                 } finally {
                     tracker.endTask();
                 }
-            }, 4000);
+            }, MEDIA_GROUP_SETTLE_MS);
             return;
         }
 
@@ -781,26 +793,60 @@ async function handleSamplePhoto(ctx, userStates) {
     }
 }
 
+async function sendReviewBillPhotos(telegram, chatId, billState) {
+    const sources = getBillPhotoSources({
+        imageUrl: billState.imageUrl,
+        imageUrls: billState.imageUrls,
+        imagePath: billState.imagePath
+    });
+
+    if (sources.length === 0) return;
+
+    const caption = `🖼️ รูปภาพสำหรับตรวจสอบ\n💰 ${Number(billState.price || 0).toLocaleString()} บาท | 📅 ${(billState.date || new Date()).toLocaleString('th-TH', { timeZone: 'Asia/Bangkok' })}`;
+
+    const withTimeout = (promise, ms = 12000) => Promise.race([
+        promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('review photo timeout')), ms))
+    ]);
+
+    if (sources.length === 1) {
+        // Single page — just sendPhoto
+        await withTimeout(telegram.sendPhoto(chatId, sources[0], { caption }));
+        return;
+    }
+
+    // Multi-page — send as a single media group (album) so user sees all pages together
+    const mediaGroup = sources.map((source, index) => ({
+        type: 'photo',
+        media: source,
+        caption: index === 0 ? caption : undefined
+    }));
+
+    try {
+        await withTimeout(telegram.sendMediaGroup(chatId, mediaGroup));
+    } catch (err) {
+        // Fallback: send individually if album fails
+        logger.warn('[Handler] sendMediaGroup failed for review, falling back to individual: %s', err.message);
+        for (const [index, source] of sources.entries()) {
+            await withTimeout(
+                telegram.sendPhoto(chatId, source, { caption: index === 0 ? caption : undefined }),
+                8000
+            ).catch(e => logger.warn('[Handler] Review fallback photo failed: %s', e.message));
+        }
+    }
+}
+
 async function triggerSequentialReview(ctx, billState, categoryReview, reviewState, userStates) {
     const chatId = ctx.chat.id;
     const { name } = ctx.botConfig || { name: billState.botName };
     const tagDisplay = billState.tag ? `🏷️ หมวด: <b>${billState.tag}</b>\n` : '';
 
-    // Show the photo for the current task
-    if (billState.imageUrl || (Array.isArray(billState.imageUrls) && billState.imageUrls.length > 0) || billState.imagePath) {
-        await ctx.reply('🖼️ รูปภาพสำหรับรายการที่ต้องการตรวจสอบ');
-        await sendBillProofs(ctx.telegram, chatId, [{
-            imageUrl: billState.imageUrl,
-            imageUrls: billState.imageUrls,
-            imagePath: billState.imagePath,
-            totalPrice: Number(billState.price || 0),
-            timestamp: billState.date || new Date()
-        }]).catch(async () => {
-            if (billState.imageUrl) {
-                await ctx.replyWithPhoto(billState.imageUrl, { caption: '🖼️ รูปภาพสำหรับรายการที่ต้องการตรวจสอบ' });
-            }
-        });
-    }
+    const sendPhotosInBackground = () => {
+        if (!billState.imageUrl && !(Array.isArray(billState.imageUrls) && billState.imageUrls.length > 0) && !billState.imagePath) return;
+        // Fire immediately in background — don't await, don't block the review prompt
+        sendReviewBillPhotos(ctx.telegram, chatId, billState)
+            .catch((error) => logger.warn('[Handler] Review photo send failed: %s', error.message));
+    };
 
     if (categoryReview.needsReview) {
         billState.stage = 'confirm_category';
@@ -809,6 +855,8 @@ async function triggerSequentialReview(ctx, billState, categoryReview, reviewSta
         userStates[chatId] = billState;
 
         const categoryHeader = `🏷️ ${categoryReview.text}`;
+        // Send photos and review prompt in parallel
+        sendPhotosInBackground();
         await ctx.reply(
             `${categoryHeader}\n🏢 ร้าน: ${billState.shopName || 'ไม่ระบุ'}\n🛒 รายการ: ${billState.items || 'ไม่ระบุ'}`,
             { parse_mode: 'HTML', ...buildCategorySuggestionKeyboard(categoryReview.suggestedTag, categoryReview.optionTags) }
@@ -820,6 +868,7 @@ async function triggerSequentialReview(ctx, billState, categoryReview, reviewSta
         billState.stage = 'confirm_price';
         userStates[chatId] = billState;
         const reviewHeader = `${reviewState.text}\n${billState.ocrRawDateText ? `🧾 วันที่ที่อ่านได้: ${billState.ocrRawDateText}\n` : ''}\n`;
+        sendPhotosInBackground();
         await ctx.reply(
             `${reviewHeader}${tagDisplay}🏢 ร้าน: ${billState.shopName}\n🛒 รายการ: ${billState.items}\n💰 AI แนะนำยอดเงิน: ${billState.price.toLocaleString()} บาท\nเลือกค่าที่ต้องการใช้ได้เลยครับ`,
             buildPriceSuggestionKeyboard(billState.price)
@@ -828,6 +877,7 @@ async function triggerSequentialReview(ctx, billState, categoryReview, reviewSta
     }
 
     userStates[chatId] = billState;
+    sendPhotosInBackground();
     await askDate(ctx, billState);
 }
 module.exports = {

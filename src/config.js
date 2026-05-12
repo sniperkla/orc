@@ -6,9 +6,15 @@ const schema = Joi.object({
   CLOUDINARY_CLOUD_NAME: Joi.string().required(),
   CLOUDINARY_API_KEY: Joi.string().required(),
   CLOUDINARY_API_SECRET: Joi.string().required(),
-  GROQ_API_KEY: Joi.string().required(),
+  GROQ_API_KEY: Joi.string().allow('').optional(),
+  TEXT_AI_API_KEY: Joi.string().allow('').optional(),
+  TEXT_AI_BASE_URL: Joi.string().uri().default('https://api.groq.com/openai/v1/chat/completions'),
+  TEXT_AI_MODEL: Joi.string().default('llama-3.1-8b-instant'),
+  TEXT_AI_THINKING_BUDGET: Joi.number().integer().min(0).default(0),
   OPENROUTER_API_KEY: Joi.string().required(),
   OCR_MODEL: Joi.string().default('google/gemini-flash-1.5'),
+  SEARCH_EXPLANATION_CONFIDENCE_THRESHOLD: Joi.number().min(0).max(1).default(0.85),
+  MEDIA_GROUP_SETTLE_MS: Joi.number().integer().min(300).max(10000).default(1200),
   PORT: Joi.number().default(3000)
 }).unknown(true);
 
@@ -59,8 +65,16 @@ module.exports = {
     apiSecret: value.CLOUDINARY_API_SECRET
   },
   groqApiKey: value.GROQ_API_KEY,
+  textAi: {
+    apiKey: value.TEXT_AI_API_KEY || value.GROQ_API_KEY || null,
+    baseUrl: value.TEXT_AI_BASE_URL,
+    model: value.TEXT_AI_MODEL,
+    thinkingBudget: value.TEXT_AI_THINKING_BUDGET
+  },
   openRouterApiKey: value.OPENROUTER_API_KEY,
   ocrModel: value.OCR_MODEL,
+  searchExplanationConfidenceThreshold: value.SEARCH_EXPLANATION_CONFIDENCE_THRESHOLD,
+  mediaGroupSettleMs: value.MEDIA_GROUP_SETTLE_MS,
   botTokens: botTokens,
   ignoredBotTokenKeys,
   duplicateBotTokenKeys,
