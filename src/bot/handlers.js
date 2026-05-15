@@ -20,11 +20,16 @@ const OCR_TARGET_MAX_DIMENSION = 1280;
 const DATE_INPUT_EXAMPLE = '08/05/2026 หรือ 08/05/2026 14:30';
 const GENERIC_BANK_TAGS = new Set(['SCB', 'KBANK', 'KRUNGTHAI', 'BBL', 'TTB', 'UOB']);
 const MEDIA_GROUP_SETTLE_MS = config.mediaGroupSettleMs || 1200;
+const CONFIRM_SUGGESTED_CATEGORY_BUTTON = '✅ ใช้หมวดที่ AI แนะนำ';
+const MANUAL_CATEGORY_BUTTON = '✏️ พิมพ์หมวดเองในแชท';
+const MANUAL_PRICE_BUTTON = '✏️ พิมพ์ยอดใหม่ในแชท';
+const MANUAL_DATE_BUTTON = '✏️ พิมพ์วันที่ใหม่ในแชท';
 
 function normalizeReviewField(fieldName) {
     const field = String(fieldName || '').trim().toLowerCase();
     if (['calendar_year', 'year', 'date', 'raw_date_text'].includes(field)) return 'date';
     if (['price', 'total', 'totalprice', 'amount'].includes(field)) return 'price';
+    if (['document', 'document_completeness', 'missing_pages', 'page_continuity', 'continuation'].includes(field)) return 'document';
     if (['tag', 'category'].includes(field)) return 'tag';
     if (['shop', 'shopname', 'merchant'].includes(field)) return 'shop';
     if (['items', 'item'].includes(field)) return 'items';
@@ -32,7 +37,7 @@ function normalizeReviewField(fieldName) {
 }
 
 function buildOcrReviewState(data, parsedDate) {
-    const reviewableFields = new Set(['date', 'price']);
+    const reviewableFields = new Set(['date', 'price', 'document']);
     const uncertainFields = new Set(
         (Array.isArray(data?.uncertain_fields) ? data.uncertain_fields : [])
             .map(normalizeReviewField)
@@ -58,6 +63,7 @@ function buildOcrReviewState(data, parsedDate) {
     const labels = {
         date: 'วันที่/ปี',
         price: 'ยอดเงิน',
+        document: 'ความครบของบิล',
         tag: 'หมวดหมู่',
         shop: 'ชื่อร้าน',
         items: 'รายการ'
@@ -125,15 +131,101 @@ function formatSuggestedPriceValue(price) {
 function buildPriceSuggestionKeyboard(price) {
     const suggestedPrice = formatSuggestedPriceValue(price) || '0';
     return Markup.keyboard([
-        [suggestedPrice, '✏️ กรอกยอดเอง'],
+        [suggestedPrice, MANUAL_PRICE_BUTTON],
         ['🗑️ ยกเลิก']
     ]).oneTime().resize();
+}
+
+function buildIncompleteBillKeyboard() {
+    return Markup.keyboard([
+        ['📤 ส่งใหม่ให้ครบทุกหน้า', '✅ บันทึกเฉพาะหน้านี้'],
+        ['🗑️ ยกเลิก']
+    ]).oneTime().resize();
+}
+
+function shouldForceManualPriceInput(state) {
+    return Boolean(
+        state
+        && state.isMultiPage
+        && state.ocrReview?.fields?.includes('price')
+    );
+}
+
+async function promptPriceReview(ctx, state) {
+    if (shouldForceManualPriceInput(state)) {
+        state.stage = 'manual_price';
+        const pageCount = Number(state.pageCount) > 1 ? state.pageCount : 2;
+        await ctx.reply(
+            `💰 บิลนี้มี ${pageCount} หน้า\nกรุณาพิมพ์ยอดรวมสุดท้ายจากหน้าสุดท้ายเท่านั้น\nห้ามนำยอดแต่ละหน้ามาบวกกัน และไม่ต้องใช้ยอดจากหน้าแรก\n\nพิมพ์ตัวเลขส่งมาในแชทได้เลย เช่น 54 หรือ 54.25`,
+            cancelMenu
+        );
+        return;
+    }
+
+    state.stage = 'confirm_price';
+    await ctx.reply(
+        `💰 AI แนะนำยอดเงิน: ${Number(state.price || 0).toLocaleString()} บาท\nกดจำนวนเงินด้านล่างเพื่อยืนยันได้เลย\nถ้าต้องการแก้ไข ให้กด "${MANUAL_PRICE_BUTTON}" แล้วพิมพ์ตัวเลขใหม่ในแชท`,
+        buildPriceSuggestionKeyboard(Number(state.price || 0))
+    );
+}
+
+async function promptIncompleteBillReview(ctx, state) {
+    state.stage = 'confirm_incomplete_bill';
+    const completeness = String(state.documentCompleteness || '').trim().toLowerCase();
+    const reason = state.documentIssueReason || (
+        completeness === 'missing_previous_page'
+            ? 'บิลนี้ดูเหมือนเป็นหน้าต่อจากหน้าก่อนหน้า'
+            : completeness === 'missing_next_page'
+                ? 'บิลนี้ดูเหมือนยังไม่ครบหน้าสุดท้าย'
+                : 'บิลนี้อาจถูกส่งมาไม่ครบทุกหน้า'
+    );
+    const lines = [
+        `⚠️ ${reason}`,
+        'ถ้ามีหลายหน้า กรุณาส่งใหม่ให้ครบทุกหน้าในข้อความเดียวหรืออัลบั้มเดียว',
+        'ถ้าต้องการบันทึกเฉพาะหน้านี้จริง ๆ กด "บันทึกเฉพาะหน้านี้" ได้ครับ'
+    ];
+
+    if (state.ocrRawDateText) {
+        lines.push(`🧾 วันที่ที่อ่านได้: ${state.ocrRawDateText}`);
+    }
+
+    await ctx.reply(lines.join('\n'), buildIncompleteBillKeyboard());
+}
+
+async function continueBillConfirmationFlow(ctx, state, userStates, mainMenu) {
+    const chatId = ctx.chat.id;
+    userStates[chatId] = state;
+
+    const pendingCategoryReview = state.pendingCategoryReview;
+    if (pendingCategoryReview?.needsReview) {
+        state.stage = 'confirm_category';
+        const categoryHeader = pendingCategoryReview.suggestedTag
+            ? `🏷️ AI แนะนำหมวดหมู่: <b>${pendingCategoryReview.suggestedTag}</b>\nกด "${CONFIRM_SUGGESTED_CATEGORY_BUTTON}" เพื่อยืนยันได้เลย\nถ้าต้องการเปลี่ยน ให้เลือกหมวดอื่นหรือกด "${MANUAL_CATEGORY_BUTTON}" แล้วพิมพ์ชื่อหมวดในแชท`
+            : `🏷️ AI ยังไม่มั่นใจหมวดหมู่ของบิลนี้\nเลือกหมวดที่ใกล้ที่สุดด้านล่างได้เลย\nหรือกด "${MANUAL_CATEGORY_BUTTON}" แล้วพิมพ์ชื่อหมวดในแชท`;
+        await ctx.reply(
+            `${categoryHeader}\n🏢 ร้าน: ${state.shopName || 'ไม่ระบุ'}\n🛒 รายการ: ${state.items || 'ไม่ระบุ'}`,
+            { parse_mode: 'HTML', ...buildCategorySuggestionKeyboard(pendingCategoryReview.suggestedTag, pendingCategoryReview.optionTags) }
+        );
+        return;
+    }
+
+    if (state.ocrReview?.fields.includes('price')) {
+        await promptPriceReview(ctx, state);
+        return;
+    }
+
+    if (state.ocrReview?.fields.includes('date') || state.forceDateInput) {
+        await askDate(ctx, state);
+        return;
+    }
+
+    await finalizeBill(ctx, state, userStates, mainMenu);
 }
 
 function buildDateSuggestionKeyboard(dateText) {
     return Markup.keyboard([
         [dateText],
-        ['✏️ กรอกวันที่เอง'],
+        [MANUAL_DATE_BUTTON],
         ['🗑️ ยกเลิก']
     ]).oneTime().resize();
 }
@@ -155,10 +247,13 @@ function buildCategorySuggestionKeyboard(suggestedTag, knownTags = []) {
         });
 
     const rows = [];
+    if (normalizedTags.length > 0 && suggestedTag) {
+        rows.push([CONFIRM_SUGGESTED_CATEGORY_BUTTON]);
+    }
     for (let i = 0; i < Math.min(normalizedTags.length, 8); i += 2) {
         rows.push(normalizedTags.slice(i, i + 2));
     }
-    rows.push(['✏️ พิมพ์หมวดเอง']);
+    rows.push([MANUAL_CATEGORY_BUTTON]);
     rows.push(['🗑️ ยกเลิก']);
 
     return Markup.keyboard(rows).oneTime().resize();
@@ -345,8 +440,10 @@ async function handlePhoto(ctx, name, userStates, mediaGroups) {
                         groups = classification.groups;
                         logger.info('[MediaGroup] AI classified %d images into %d groups: %s (reason: %s)', totalImages, groups.length, JSON.stringify(groups), classification.reasoning || '-');
                     } else {
-                        groups = group.images.map((_, i) => [i]);
-                        logger.warn('[MediaGroup] Classification failed, treating each image as separate bill');
+                        groups = totalImages === 2
+                            ? [[0, 1]]
+                            : group.images.map((_, i) => [i]);
+                        logger.warn('[MediaGroup] Classification failed, using %s fallback', totalImages === 2 ? 'merge-first for 2-page album' : 'per-image split');
                     }
 
                     await ctx.reply(`⚙️ กำลังประมวลผลบิลจำนวน ${groups.length} รายการ (จากทั้งหมด ${totalImages} รูป)...`);
@@ -432,8 +529,12 @@ async function handlePhoto(ctx, name, userStates, mediaGroups) {
                             _id: billId, botName: name, imagePath: localPath, fileName,
                             price, date, stage: 'confirm_data', imageUrl: primaryUrl,
                             imageUrls: validUrls,
+                            isMultiPage,
+                            pageCount: subGroupImages.length,
                             shopName: reviewedData.shop, items: reviewedData.items, tag: reviewedData.tag,
                             ocrRawDateText: reviewedData.raw_date_text || reviewedData.date,
+                            documentCompleteness: reviewedData.document_completeness,
+                            documentIssueReason: reviewedData.confirmation_message || '',
                             imageHash: primaryImg.imageHash,        // primary page hash
                             imageHashes: allHashes,                  // ALL page hashes for future duplicate checks
                             cloudinaryUrl: cloudinaryUrls[0] || null, ocrText: JSON.stringify(reviewedData)
@@ -481,6 +582,11 @@ async function handlePhoto(ctx, name, userStates, mediaGroups) {
                     }
                     
                     if (queue.length > 0) {
+                        queue.sort((left, right) => {
+                            const leftNeedsDocumentReview = left?.reviewState?.fields?.includes('document') ? 1 : 0;
+                            const rightNeedsDocumentReview = right?.reviewState?.fields?.includes('document') ? 1 : 0;
+                            return leftNeedsDocumentReview - rightNeedsDocumentReview;
+                        });
                         await ctx.reply(`🔍 พบ ${queue.length} รายการที่ต้องการการยืนยัน... กำลังเริ่มตรวจสอบทีละรายการครับ`);
                         const first = queue.shift();
                         first.billState.albumQueue = queue;
@@ -537,14 +643,25 @@ async function handlePhoto(ctx, name, userStates, mediaGroups) {
             _id: billId, botName: name, fileName, imagePath: localPath,
             price, date, shopName: correctedData.shop, items: correctedData.items, tag, 
             ocrText: JSON.stringify(correctedData), cloudinaryUrl, stage: 'confirm_price', imageHash,
+            isMultiPage: false,
+            pageCount: 1,
             ocrReview: reviewState,
             ocrRawDateText: rawDateText,
+            documentCompleteness: correctedData.document_completeness,
+            documentIssueReason: correctedData.confirmation_message || '',
             forceDateInput: !date,
             suggestedPriceText: formatSuggestedPriceValue(price),
             suggestedDateText: correctedData.date || '',
             suggestedCategoryText: categoryReview.suggestedTag || tag || '',
-            categoryOptions: categoryReview.optionTags || []
+            categoryOptions: categoryReview.optionTags || [],
+            pendingCategoryReview: categoryReview
         };
+
+        if (reviewState.fields.includes('document')) {
+            userStates[chatId] = billState;
+            await promptIncompleteBillReview(ctx, billState);
+            return;
+        }
 
         const tagDisplay = tag !== 'OTHER' ? `🏷️ ประเภท: ${normalizeTagDisplay(tag)}\n` : '';
         if (categoryReview.needsReview) {
@@ -587,10 +704,8 @@ async function handlePhoto(ctx, name, userStates, mediaGroups) {
 
         if (reviewState.fields.includes('price')) {
             const reviewHeader = `${reviewState.text}\n${rawDateText ? `🧾 วันที่ที่อ่านได้: ${rawDateText}\n` : ''}\n`;
-            await ctx.reply(
-                `${reviewHeader}${tagDisplay}🏢 ร้าน: ${data.shop}\n🛒 รายการ: ${data.items}\n💰 AI แนะนำยอดเงิน: ${price.toLocaleString()} บาท\nเลือกค่าที่ต้องการใช้ได้เลยครับ`,
-                buildPriceSuggestionKeyboard(price)
-            );
+            await ctx.reply(`${reviewHeader}${tagDisplay}🏢 ร้าน: ${data.shop}\n🛒 รายการ: ${data.items}`);
+            await promptPriceReview(ctx, billState);
             return;
         }
 
@@ -645,6 +760,28 @@ async function checkIsNewTagForSample(tag) {
     }
 }
 
+async function advanceAlbumQueue(ctx, state, userStates, options = {}) {
+    const queue = Array.isArray(state?.albumQueue) ? state.albumQueue : [];
+    const skippedLabel = String(options.skippedLabel || '').trim();
+
+    if (queue.length > 0) {
+        const nextTask = queue.shift();
+        nextTask.billState.albumQueue = queue;
+        const remaining = nextTask.billState.albumQueue.length;
+        const lead = skippedLabel ? `⏭️ ${skippedLabel}` : '⏭️ ข้ามรายการนี้แล้ว';
+        const suffix = remaining > 0
+            ? `มาดูรายการถัดไปครับ (เหลืออีก ${remaining} รายการในคิว)`
+            : 'มาดูรายการสุดท้ายในอัลบั้มนี้ครับ';
+
+        await ctx.reply(`${lead} ${suffix}`.trim());
+        await triggerSequentialReview(ctx, nextTask.billState, nextTask.categoryReview, nextTask.reviewState, userStates);
+        return true;
+    }
+
+    delete userStates[ctx.chat.id];
+    return false;
+}
+
 async function finalizeBill(ctx, state, userStates, mainMenu) {
     const url = state.cloudinaryUrl || `http://upload.eaqdragon.com:82/images/${state.botName}/${state.fileName}`;
     const bill = await new Bill({ ...state, totalPrice: state.price, timestamp: state.date || new Date(), confirmed: true, imageUrl: url }).save();
@@ -660,15 +797,7 @@ async function finalizeBill(ctx, state, userStates, mainMenu) {
         await ctx.reply(formatSavedBillMessage(state, '✅ บันทึกแล้ว'), mainMenu);
     }
 
-    // Sequential Review Logic
-    if (state.albumQueue && state.albumQueue.length > 0) {
-        const nextTask = state.albumQueue.shift();
-        nextTask.billState.albumQueue = state.albumQueue;
-        const remaining = nextTask.billState.albumQueue.length;
-        const progressMsg = remaining > 0 ? `⏭️ มาดูรายการถัดไปครับ (เหลืออีก ${remaining} รายการในคิว)` : `⏭️ มาดูรายการสุดท้ายในอัลบั้มนี้ครับ`;
-        await ctx.reply(progressMsg);
-        await triggerSequentialReview(ctx, nextTask.billState, nextTask.categoryReview, nextTask.reviewState, userStates);
-    } else {
+    if (!(await advanceAlbumQueue(ctx, state, userStates))) {
         delete userStates[ctx.chat.id];
     }
 }
@@ -704,12 +833,21 @@ async function handleTrainNewTagAction(ctx) {
 
 async function askManualPrice(ctx, state) {
     state.stage = 'manual_price';
-    await ctx.reply('💰 กรุณาพิมพ์ยอดเงินใหม่ เช่น 54 หรือ 54.25', cancelMenu);
+    if (state?.isMultiPage) {
+        const pageCount = Number(state.pageCount) > 1 ? state.pageCount : 2;
+        await ctx.reply(
+            `💰 โหมดแก้ไขยอดเงิน\nบิลนี้มี ${pageCount} หน้า กรุณาพิมพ์ยอดรวมสุดท้ายจากหน้าสุดท้าย เช่น 54 หรือ 54.25\nห้ามนำยอดแต่ละหน้ามาบวกกัน และไม่ต้องใช้ยอดจากหน้าแรก\n\nพิมพ์ตัวเลขใหม่ส่งมาในแชทได้เลย`,
+            cancelMenu
+        );
+        return;
+    }
+
+    await ctx.reply('💰 โหมดแก้ไขยอดเงิน\nกรุณาพิมพ์ยอดเงินใหม่ในแชท เช่น 54 หรือ 54.25', cancelMenu);
 }
 
 async function askManualCategory(ctx, state) {
     state.stage = 'manual_category';
-    await ctx.reply('🏷️ กรุณาพิมพ์หมวดหมู่ใหม่ เช่น ของกิน, SCB, วิลล่ามาร์เก็ต', cancelMenu);
+    await ctx.reply('🏷️ โหมดแก้ไขหมวดหมู่\nกรุณาพิมพ์ชื่อหมวดหมู่ใหม่ในแชท เช่น ของกิน, SCB, วิลล่ามาร์เก็ต', cancelMenu);
 }
 
 async function askDate(ctx, state) {
@@ -723,7 +861,7 @@ async function askDate(ctx, state) {
         reviewLines.push(`🧾 วันที่ที่อ่านได้: ${state.ocrRawDateText}`);
     }
     if (state.forceDateInput) {
-        reviewLines.push(`📅 กรุณาพิมพ์วันที่ในบิลใหม่ เช่น ${DATE_INPUT_EXAMPLE}`);
+        reviewLines.push(`📅 กรุณาพิมพ์วันที่ในบิลใหม่ในแชท เช่น ${DATE_INPUT_EXAMPLE}`);
         state.stage = 'manual_date';
         await ctx.reply(reviewLines.join('\n'), cancelMenu);
         return;
@@ -733,7 +871,7 @@ async function askDate(ctx, state) {
     state.suggestedDateText = state.suggestedDateText || (state.date ? `${padDateNumber(state.date.getDate())}/${padDateNumber(state.date.getMonth() + 1)}/${state.date.getFullYear()} ${padDateNumber(state.date.getHours())}:${padDateNumber(state.date.getMinutes())}` : '');
     const reviewPrefix = reviewLines.length > 0 ? `${reviewLines.join('\n')}\n\n` : '';
     await ctx.reply(
-        `${reviewPrefix}📅 AI แนะนำวันที่: ${dateStr}\nเลือกค่าที่ต้องการใช้ได้เลยครับ`,
+        `${reviewPrefix}📅 AI แนะนำวันที่: ${dateStr}\nกดวันที่ด้านล่างเพื่อยืนยันได้เลย\nถ้าต้องการแก้ไข ให้กด "${MANUAL_DATE_BUTTON}" แล้วพิมพ์วันที่ใหม่ในแชท`,
         buildDateSuggestionKeyboard(state.suggestedDateText || dateStr)
     );
 }
@@ -848,6 +986,15 @@ async function triggerSequentialReview(ctx, billState, categoryReview, reviewSta
             .catch((error) => logger.warn('[Handler] Review photo send failed: %s', error.message));
     };
 
+    billState.pendingCategoryReview = categoryReview;
+
+    if (reviewState.fields.includes('document')) {
+        userStates[chatId] = billState;
+        sendPhotosInBackground();
+        await promptIncompleteBillReview(ctx, billState);
+        return;
+    }
+
     if (categoryReview.needsReview) {
         billState.stage = 'confirm_category';
         billState.suggestedTag = categoryReview.suggestedTag;
@@ -858,21 +1005,18 @@ async function triggerSequentialReview(ctx, billState, categoryReview, reviewSta
         // Send photos and review prompt in parallel
         sendPhotosInBackground();
         await ctx.reply(
-            `${categoryHeader}\n🏢 ร้าน: ${billState.shopName || 'ไม่ระบุ'}\n🛒 รายการ: ${billState.items || 'ไม่ระบุ'}`,
+            `${categoryHeader}\nกด "${CONFIRM_SUGGESTED_CATEGORY_BUTTON}" เพื่อใช้หมวดที่ AI แนะนำได้เลย\nถ้าต้องการเปลี่ยน ให้เลือกหมวดอื่นหรือกด "${MANUAL_CATEGORY_BUTTON}" แล้วพิมพ์ชื่อหมวดในแชท\n🏢 ร้าน: ${billState.shopName || 'ไม่ระบุ'}\n🛒 รายการ: ${billState.items || 'ไม่ระบุ'}`,
             { parse_mode: 'HTML', ...buildCategorySuggestionKeyboard(categoryReview.suggestedTag, categoryReview.optionTags) }
         );
         return;
     }
 
     if (reviewState.fields.includes('price')) {
-        billState.stage = 'confirm_price';
         userStates[chatId] = billState;
         const reviewHeader = `${reviewState.text}\n${billState.ocrRawDateText ? `🧾 วันที่ที่อ่านได้: ${billState.ocrRawDateText}\n` : ''}\n`;
         sendPhotosInBackground();
-        await ctx.reply(
-            `${reviewHeader}${tagDisplay}🏢 ร้าน: ${billState.shopName}\n🛒 รายการ: ${billState.items}\n💰 AI แนะนำยอดเงิน: ${billState.price.toLocaleString()} บาท\nเลือกค่าที่ต้องการใช้ได้เลยครับ`,
-            buildPriceSuggestionKeyboard(billState.price)
-        );
+        await ctx.reply(`${reviewHeader}${tagDisplay}🏢 ร้าน: ${billState.shopName}\n🛒 รายการ: ${billState.items}`);
+        await promptPriceReview(ctx, billState);
         return;
     }
 
@@ -886,9 +1030,15 @@ module.exports = {
     sendExcel,
     parseDate,
     finalizeBill,
+    advanceAlbumQueue,
     askDate,
     askManualPrice,
     askManualCategory,
     handleTrainNewTagAction,
-    DATE_INPUT_EXAMPLE
+    continueBillConfirmationFlow,
+    DATE_INPUT_EXAMPLE,
+    CONFIRM_SUGGESTED_CATEGORY_BUTTON,
+    MANUAL_CATEGORY_BUTTON,
+    MANUAL_PRICE_BUTTON,
+    MANUAL_DATE_BUTTON
 };

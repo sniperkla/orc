@@ -1,6 +1,22 @@
 const Joi = require('joi');
 require('dotenv').config();
 
+function hasNonEmptyEnvValue(value) {
+  return typeof value === 'string' ? value.trim().length > 0 : Boolean(value);
+}
+
+const GROQ_TEXT_MODEL_NAMES = new Set([
+  'openai/gpt-oss-20b',
+  'openai/gpt-oss-120b'
+]);
+
+function looksLikeOpenRouterModel(model) {
+  const normalized = String(model || '').trim();
+  if (!normalized) return false;
+  if (GROQ_TEXT_MODEL_NAMES.has(normalized)) return false;
+  return normalized.includes('/') || normalized.startsWith('@preset/');
+}
+
 const schema = Joi.object({
   MONGO_URI: Joi.string().required(),
   CLOUDINARY_CLOUD_NAME: Joi.string().required(),
@@ -8,8 +24,8 @@ const schema = Joi.object({
   CLOUDINARY_API_SECRET: Joi.string().required(),
   GROQ_API_KEY: Joi.string().allow('').optional(),
   TEXT_AI_API_KEY: Joi.string().allow('').optional(),
-  TEXT_AI_BASE_URL: Joi.string().uri().default('https://api.groq.com/openai/v1/chat/completions'),
-  TEXT_AI_MODEL: Joi.string().default('llama-3.1-8b-instant'),
+  TEXT_AI_BASE_URL: Joi.string().uri().allow('').optional(),
+  TEXT_AI_MODEL: Joi.string().default('openai/gpt-oss-120b'),
   TEXT_AI_THINKING_BUDGET: Joi.number().integer().min(0).default(0),
   OPENROUTER_API_KEY: Joi.string().required(),
   OCR_MODEL: Joi.string().default('google/gemini-flash-1.5'),
@@ -57,6 +73,20 @@ if (botTokens.length === 0) {
   throw new Error('Config validation error: No valid BOT_TOKEN keys found in .env');
 }
 
+const hasExplicitTextAiBaseUrl = hasNonEmptyEnvValue(process.env.TEXT_AI_BASE_URL);
+const hasExplicitTextAiApiKey = hasNonEmptyEnvValue(process.env.TEXT_AI_API_KEY);
+const useOpenRouterForTextAi = !hasExplicitTextAiBaseUrl && looksLikeOpenRouterModel(value.TEXT_AI_MODEL);
+
+const resolvedTextAiBaseUrl = hasExplicitTextAiBaseUrl
+  ? String(process.env.TEXT_AI_BASE_URL).trim()
+  : (useOpenRouterForTextAi
+    ? 'https://openrouter.ai/api/v1/chat/completions'
+    : 'https://api.groq.com/openai/v1/chat/completions');
+
+const resolvedTextAiApiKey = hasExplicitTextAiApiKey
+  ? String(process.env.TEXT_AI_API_KEY).trim()
+  : (useOpenRouterForTextAi ? value.OPENROUTER_API_KEY : value.GROQ_API_KEY) || null;
+
 module.exports = {
   mongoUri: value.MONGO_URI,
   cloudinary: {
@@ -66,8 +96,8 @@ module.exports = {
   },
   groqApiKey: value.GROQ_API_KEY,
   textAi: {
-    apiKey: value.TEXT_AI_API_KEY || value.GROQ_API_KEY || null,
-    baseUrl: value.TEXT_AI_BASE_URL,
+    apiKey: resolvedTextAiApiKey,
+    baseUrl: resolvedTextAiBaseUrl,
     model: value.TEXT_AI_MODEL,
     thinkingBudget: value.TEXT_AI_THINKING_BUDGET
   },

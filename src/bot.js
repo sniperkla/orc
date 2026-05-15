@@ -4,11 +4,11 @@ const Subscriber = require('./models/Subscriber');
 const config = require('./config');
 const logger = require('./logger');
 const storage = require('./storage');
-const { getReport, getCategoryBreakdown, sendBillProofs } = require('./reports');
+const { getReport, getCategoryBreakdown, sendBillProofs, getBillPhotoSources } = require('./reports');
 const { generateSpendChartBuffer } = require('./utils/visuals');
-const { parseUserIntent, looksLikeFinancialQuery, generateFinancialInsights } = require('./ai');
+const { parseUserIntent, looksLikeFinancialQuery, generateFinancialInsights, buildSearchExecutionPlan } = require('./ai');
 const { mainMenu, billMenu, recordMenu, confirmKeyboard } = require('./bot/menus');
-const { handlePhoto, handleSamplePhoto, sendExcel, parseDate, finalizeBill, askDate, askManualPrice, askManualCategory, handleTrainNewTagAction, DATE_INPUT_EXAMPLE } = require('./bot/handlers');
+const { handlePhoto, handleSamplePhoto, sendExcel, parseDate, finalizeBill, advanceAlbumQueue, askDate, askManualPrice, askManualCategory, handleTrainNewTagAction, continueBillConfirmationFlow, DATE_INPUT_EXAMPLE, CONFIRM_SUGGESTED_CATEGORY_BUTTON, MANUAL_CATEGORY_BUTTON, MANUAL_PRICE_BUTTON, MANUAL_DATE_BUTTON } = require('./bot/handlers');
 const { saveCorrection } = require('./utils/corrections');
 
 /**
@@ -35,6 +35,52 @@ function createBot(botConfig) {
 
     function escapeRegex(value) {
         return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    function formatBillDateForMessage(value) {
+        return value ? new Date(value).toLocaleString('th-TH') : '-';
+    }
+
+    function formatManageEditNotice(field, previousBill = null, update = {}) {
+        if (field === 'price') {
+            const previousPrice = Number(previousBill?.totalPrice || 0).toLocaleString();
+            const nextPrice = Number(update.totalPrice || 0).toLocaleString();
+            return `✅ แก้ไขราคาเรียบร้อยแล้ว\n💰 ราคา: ${previousPrice} → ${nextPrice} บาท`;
+        }
+        if (field === 'date') {
+            const previousDate = formatBillDateForMessage(previousBill?.timestamp);
+            const nextDate = formatBillDateForMessage(update.timestamp);
+            return `✅ แก้ไขวันที่เรียบร้อยแล้ว\n📅 วันที่บิล: ${previousDate} → ${nextDate}`;
+        }
+        if (field === 'tag') {
+            return `✅ แก้ไขหมวดหมู่เรียบร้อยแล้ว\n🏷️ หมวดหมู่: ${previousBill?.tag || '-'} → ${update.tag || '-'}`;
+        }
+        return `✅ แก้ไข ${field} เรียบร้อยแล้ว`;
+    }
+
+    function formatEditSuccessMessage(field, previousBill = null, update = {}) {
+        const shopLine = previousBill?.shopName ? `\n🏢 ร้าน: ${previousBill.shopName}` : '';
+        const currentBillDate = field === 'date'
+            ? formatBillDateForMessage(update.timestamp)
+            : formatBillDateForMessage(previousBill?.timestamp);
+        const billDateLine = currentBillDate && currentBillDate !== '-'
+            ? `\n📅 วันที่บิล: ${currentBillDate}`
+            : '';
+
+        if (field === 'price') {
+            const previousPrice = Number(previousBill?.totalPrice || 0).toLocaleString();
+            const nextPrice = Number(update.totalPrice || 0).toLocaleString();
+            return `✅ แก้ไขราคาเรียบร้อยแล้ว${shopLine}${billDateLine}\n💰 ราคา: ${previousPrice} → ${nextPrice} บาท`;
+        }
+        if (field === 'date') {
+            const previousDate = formatBillDateForMessage(previousBill?.timestamp);
+            const nextDate = formatBillDateForMessage(update.timestamp);
+            return `✅ แก้ไขวันที่เรียบร้อยแล้ว${shopLine}\n📅 วันที่บิล: ${previousDate} → ${nextDate}`;
+        }
+        if (field === 'tag') {
+            return `✅ แก้ไขหมวดหมู่เรียบร้อยแล้ว${shopLine}${billDateLine}\n🏷️ หมวดหมู่: ${previousBill?.tag || '-'} → ${update.tag || '-'}`;
+        }
+        return `✅ แก้ไข ${field} เรียบร้อยแล้ว${shopLine}${billDateLine}`;
     }
 
     function normalizeEntityText(value) {
@@ -292,6 +338,37 @@ function createBot(botConfig) {
         };
     }
 
+    function buildSearchArtifactsFromPlan(plan) {
+        const result = {
+            extraQuery: {},
+            resolvedTargetLabel: '',
+            resolvedItemLabel: '',
+            searchMatchExplanation: plan?.explanation || ''
+        };
+
+        if (!plan || !plan.action) return result;
+
+        if (plan.action === 'filter_tag' && plan.tag) {
+            result.resolvedTargetLabel = '';
+            return result;
+        }
+
+        const searchTerm = String(plan.search_term || '').trim();
+        const searchFields = Array.isArray(plan.search_fields) ? plan.search_fields.filter(Boolean) : [];
+        if (!searchTerm || searchFields.length === 0) return result;
+
+        const regex = buildContainsRegex(searchTerm);
+        result.extraQuery.$or = searchFields.map((field) => ({ [field]: regex }));
+
+        if (plan.action === 'search_shop') {
+            result.resolvedTargetLabel = plan.resolved_label || searchTerm;
+        } else if (plan.action === 'search_item') {
+            result.resolvedItemLabel = plan.resolved_label || searchTerm;
+        }
+
+        return result;
+    }
+
     function parsePriceInput(text) {
         if (typeof text !== 'string') return NaN;
         const normalized = text.replace(/[^0-9.,-]/g, '').replace(/,/g, '');
@@ -319,7 +396,7 @@ function createBot(botConfig) {
         return true;
     }
 
-    function createManageSession({ startDate, endDate, filterType, tag = null, shopName = null, label = null, extraQuery = {}, sortOption = null, limit = null }) {
+    function createManageSession({ startDate, endDate, filterType, tag = null, shopName = null, shopLabel = null, label = null, extraQuery = {}, sortOption = null, limit = null }) {
         const sessionId = Math.random().toString(36).slice(2, 10);
         // Serialize RegExp in extraQuery for storage
         const serializableExtra = {};
@@ -332,6 +409,7 @@ function createBot(botConfig) {
             filterType,
             tag: tag ? tag.toUpperCase() : null,
             shopName: shopName || null,
+            shopLabel: shopLabel || shopName || null,
             label,
             extraQuery: serializableExtra,
             sortOption,
@@ -391,7 +469,7 @@ function createBot(botConfig) {
         lines.push(`📚 <b>หน้า:</b> ${page + 1}/${totalPages}`);
         lines.push(`🗂️ <b>อ้างอิง:</b> ${scopeLabel}`);
         if (session.tag) lines.push(`🏷️ <b>หมวด:</b> ${session.tag}`);
-        if (session.shopName) lines.push(`🏪 <b>ร้าน:</b> ${session.shopName}`);
+        if (session.shopLabel || session.shopName) lines.push(`🏪 <b>ร้าน:</b> ${session.shopLabel || session.shopName}`);
 
         return lines.join('\n');
     }
@@ -430,7 +508,10 @@ function createBot(botConfig) {
     function buildManageDetailText(bill, notice = null) {
         const lines = [];
 
-        if (notice) lines.push(`✨ <b>${notice}</b>\n`);
+        if (notice) {
+            lines.push(...String(notice).split('\n'));
+            lines.push('');
+        }
         lines.push('<b>🔍 ตรวจสอบรายการ</b>');
         lines.push(`<code>————————————————————————</code>`);
         lines.push(`🏢 <b>ร้าน:</b> <code>${bill.shopName || 'ไม่ทราบร้าน'}</code>`);
@@ -455,6 +536,9 @@ function createBot(botConfig) {
             }
             return await ctx.editMessageText(text, extra);
         } catch (error) {
+            if (error?.description?.includes('message is not modified')) {
+                return null;
+            }
             logger.warn('[Bot] Interactive message update failed: %s', error.message);
             return ctx.reply(text, extra);
         }
@@ -465,6 +549,9 @@ function createBot(botConfig) {
         try {
             return await bot.telegram.editMessageText(chatId, messageId, undefined, text, extra);
         } catch (error) {
+            if (error?.description?.includes('message is not modified')) {
+                return null;
+            }
             logger.warn('[Bot] Interactive message update by id failed: %s', error.message);
             return bot.telegram.sendMessage(chatId, text, extra);
         }
@@ -551,6 +638,7 @@ function createBot(botConfig) {
             return renderManageList(ctx, sessionId, page, 'รายการนี้อาจถูกลบไปแล้ว');
         }
 
+        const hasBillPhotos = getBillPhotoSources(bill).length > 0;
         const rows = [
             [
                 Markup.button.callback('💰 แก้ไขราคา', `manage_edit:price:${bill._id}:${sessionId}:${page}`),
@@ -558,7 +646,7 @@ function createBot(botConfig) {
             ],
             [
                 Markup.button.callback('🏷️ แก้ไขหมวด', `manage_tag:${bill._id}:${sessionId}:${page}`),
-                ...((bill.imageUrl || bill.imagePath || (Array.isArray(bill.imageUrls) && bill.imageUrls.length > 0)) ? [Markup.button.callback('🖼️ ดูรูปบิล', `manage_photo:${bill._id}:${sessionId}:${page}`)] : [])
+                ...(hasBillPhotos ? [Markup.button.callback('🖼️ ดูรูปบิล', `manage_photo:${bill._id}:${sessionId}:${page}`)] : [])
             ],
             [
                 Markup.button.callback('🗑️ ลบรายการ', `manage_delete:${bill._id}:${sessionId}:${page}`),
@@ -567,6 +655,53 @@ function createBot(botConfig) {
         ];
 
         return updateInteractiveMessage(ctx, buildManageDetailText(bill, notice), Markup.inlineKeyboard(rows));
+    }
+
+    async function renderManageDetailFresh(chatId, sessionId, billId, page = 0, notice = null, replaceMessageId = null) {
+        const session = getManageSession(sessionId);
+        if (!session) {
+            return bot.telegram.sendMessage(chatId, 'ลิงก์จัดการหมดอายุแล้วครับ ลองกดปุ่ม "จัดการรายการที่พบ" ใหม่อีกครั้ง');
+        }
+
+        const { query } = buildManageQuery(session);
+        const bill = await Bill.findOne({ ...query, _id: billId });
+        if (!bill) {
+            if (replaceMessageId) {
+                await bot.telegram.deleteMessage(chatId, replaceMessageId).catch(() => {});
+            }
+            return bot.telegram.sendMessage(chatId, 'รายการนี้อาจถูกลบไปแล้วครับ', {
+                parse_mode: 'HTML',
+                ...Markup.inlineKeyboard([[Markup.button.callback('✖️ ปิด', 'manage_close')]])
+            });
+        }
+
+        const hasBillPhotos = getBillPhotoSources(bill).length > 0;
+        const rows = [
+            [
+                Markup.button.callback('💰 แก้ไขราคา', `manage_edit:price:${bill._id}:${sessionId}:${page}`),
+                Markup.button.callback('📅 แก้ไขวันที่', `manage_edit:date:${bill._id}:${sessionId}:${page}`)
+            ],
+            [
+                Markup.button.callback('🏷️ แก้ไขหมวด', `manage_tag:${bill._id}:${sessionId}:${page}`),
+                ...(hasBillPhotos ? [Markup.button.callback('🖼️ ดูรูปบิล', `manage_photo:${bill._id}:${sessionId}:${page}`)] : [])
+            ],
+            [
+                Markup.button.callback('🗑️ ลบรายการ', `manage_delete:${bill._id}:${sessionId}:${page}`),
+                Markup.button.callback('🔙 กลับ', `manage_page:${sessionId}:${page}`)
+            ]
+        ];
+
+        const sent = await bot.telegram.sendMessage(
+            chatId,
+            buildManageDetailText(bill, notice),
+            { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
+        );
+
+        if (replaceMessageId) {
+            await bot.telegram.deleteMessage(chatId, replaceMessageId).catch(() => {});
+        }
+
+        return sent;
     }
 
     async function renderManageDetailById(chatId, messageId, sessionId, billId, page = 0, notice = null) {
@@ -586,6 +721,7 @@ function createBot(botConfig) {
             );
         }
 
+        const hasBillPhotos = getBillPhotoSources(bill).length > 0;
         const rows = [
             [
                 Markup.button.callback('💰 แก้ไขราคา', `manage_edit:price:${bill._id}:${sessionId}:${page}`),
@@ -593,7 +729,7 @@ function createBot(botConfig) {
             ],
             [
                 Markup.button.callback('🏷️ แก้ไขหมวด', `manage_tag:${bill._id}:${sessionId}:${page}`),
-                ...((bill.imageUrl || bill.imagePath || (Array.isArray(bill.imageUrls) && bill.imageUrls.length > 0)) ? [Markup.button.callback('🖼️ ดูรูปบิล', `manage_photo:${bill._id}:${sessionId}:${page}`)] : [])
+                ...(hasBillPhotos ? [Markup.button.callback('🖼️ ดูรูปบิล', `manage_photo:${bill._id}:${sessionId}:${page}`)] : [])
             ],
             [
                 Markup.button.callback('🗑️ ลบรายการ', `manage_delete:${bill._id}:${sessionId}:${page}`),
@@ -604,30 +740,33 @@ function createBot(botConfig) {
         return updateInteractiveMessageById(chatId, messageId, buildManageDetailText(bill, notice), Markup.inlineKeyboard(rows));
     }
 
-    async function handleManagedTagUpdateResult(ctx, sessionId, billId, page, newTag, mode = 'callback', messageId = null) {
+    async function handleManagedTagUpdateResult(ctx, sessionId, billId, page, newTag, previousBill = null, mode = 'callback', messageId = null) {
         const session = getManageSession(sessionId);
         const normalizedTag = String(newTag || '').trim().toUpperCase();
+        const detailNotice = formatManageEditNotice('tag', previousBill, { tag: normalizedTag });
 
         if (session?.tag && session.tag !== normalizedTag) {
-            const notice = `อัปเดตหมวดหมู่เป็น ${normalizedTag} แล้ว และรายการนี้ย้ายออกจากตัวกรองเดิม`;
+            const notice = `${detailNotice}\n📦 รายการนี้ย้ายออกจากตัวกรองเดิมแล้ว`;
             if (mode === 'text' && messageId) {
-                return renderManageListById(ctx.chat.id, messageId, sessionId, page, notice);
+                const sent = await renderManageList(ctx, sessionId, page, notice);
+                await ctx.telegram.deleteMessage(ctx.chat.id, messageId).catch(() => {});
+                return sent;
             }
             return renderManageList(ctx, sessionId, page, notice);
         }
 
         if (mode === 'text' && messageId) {
-            return renderManageDetailById(
+            return renderManageDetailFresh(
                 ctx.chat.id,
-                messageId,
                 sessionId,
                 billId,
                 page,
-                `อัปเดตหมวดหมู่เป็น ${normalizedTag} แล้ว`
+                detailNotice,
+                messageId
             );
         }
 
-        return renderManageDetail(ctx, sessionId, billId, page, `อัปเดตหมวดหมู่เป็น ${normalizedTag} แล้ว`);
+        return renderManageDetail(ctx, sessionId, billId, page, detailNotice);
     }
 
     async function renderManageListById(chatId, messageId, sessionId, requestedPage = 0, notice = null) {
@@ -695,7 +834,7 @@ function createBot(botConfig) {
         rows.push([Markup.button.callback('✏️ พิมพ์หมวดเอง (พิมพ์ในแชท)', 'manage_noop')]);
         rows.push([Markup.button.callback('🔙 กลับรายละเอียด', `manage_view:${sessionId}:${billId}:${page}`)]);
 
-        const text = `🏷️ <b>เลือกหมวดหมู่ใหม่</b>\n\nรายการเดิม: <b>${bill.tag || 'OTHER'}</b>\n\n<i>กดเลือกจากรายการด้านบน\nหรือพิมพ์ชื่อหมวดใหม่ส่งมาในแชทได้เลยครับ</i>`;
+        const text = `🏷️ <b>เลือกหมวดหมู่ใหม่</b>\n\nรายการเดิม: <b>${bill.tag || 'OTHER'}</b>\n\n<i>กดเลือกจากรายการด้านบนได้เลย\nหากต้องการพิมพ์เอง ให้กดปุ่ม "พิมพ์หมวดเอง (พิมพ์ในแชท)" แล้วพิมพ์ชื่อหมวดใหม่ส่งมาในแชทครับ</i>`;
         return updateInteractiveMessage(ctx, text, Markup.inlineKeyboard(rows));
     }
 
@@ -846,6 +985,14 @@ function createBot(botConfig) {
     bot.action(/^manage_open:([^:]+)$/, async (ctx) => {
         try {
             const sessionId = ctx.match[1];
+            // Clear any active editing state and dismiss forceReply prompt
+            const prevState = userStates[ctx.chat.id];
+            if (prevState?.stage === 'editing_bill') {
+                if (prevState.promptMsgId) {
+                    await ctx.telegram.deleteMessage(ctx.chat.id, prevState.promptMsgId).catch(() => {});
+                }
+                delete userStates[ctx.chat.id];
+            }
             await renderManageList(ctx, sessionId, 0);
             await ctx.answerCbQuery();
         } catch (err) { logger.error('[Bot] Manage Open Error: %s', err.message); }
@@ -884,6 +1031,9 @@ function createBot(botConfig) {
             if (bills.length === 0) return ctx.reply('ไม่พบรูปภาพ');
             
             const sentIds = await sendBillProofs(bot.telegram, ctx.chat.id, bills, null);
+            if (sentIds.length === 0) {
+                return ctx.reply('ไม่พบรูปภาพ');
+            }
             if (sentIds.length > 0) {
                 session.proofMessageIds = [...(session.proofMessageIds || []), ...sentIds];
             }
@@ -907,6 +1057,14 @@ function createBot(botConfig) {
             const sessionId = ctx.match[1];
             const billId = ctx.match[2];
             const page = Number(ctx.match[3]);
+            // Clear any active editing state and dismiss forceReply prompt
+            const prevState = userStates[ctx.chat.id];
+            if (prevState?.stage === 'editing_bill') {
+                if (prevState.promptMsgId) {
+                    await ctx.telegram.deleteMessage(ctx.chat.id, prevState.promptMsgId).catch(() => {});
+                }
+                delete userStates[ctx.chat.id];
+            }
             await renderManageDetail(ctx, sessionId, billId, page);
             await ctx.answerCbQuery();
         } catch (err) { logger.error('[Bot] Manage View Error: %s', err.message); }
@@ -919,7 +1077,7 @@ function createBot(botConfig) {
             const page = Number(ctx.match[3]);
             const bill = await Bill.findById(billId);
 
-            if (!bill || (!bill.imageUrl && !bill.imagePath && !(Array.isArray(bill.imageUrls) && bill.imageUrls.length > 0))) {
+            if (!bill || getBillPhotoSources(bill).length === 0) {
                 await ctx.answerCbQuery('ไม่พบรูปบิล');
                 return;
             }
@@ -937,6 +1095,12 @@ function createBot(botConfig) {
             const sessionId = ctx.match[3];
             const page = Number(ctx.match[4]);
 
+            // Delete any lingering forceReply prompt so Telegram re-scrolls fresh
+            const prevState = userStates[ctx.chat.id];
+            if (prevState?.promptMsgId) {
+                await ctx.telegram.deleteMessage(ctx.chat.id, prevState.promptMsgId).catch(() => {});
+            }
+
             userStates[ctx.chat.id] = {
                 stage: 'editing_bill',
                 billId,
@@ -952,10 +1116,16 @@ function createBot(botConfig) {
                 ? '📝 <b>พิมพ์ราคาใหม่ (บาท)</b> ส่งมาได้เลยครับ:'
                 : `📝 <b>พิมพ์วันที่ใหม่</b> เช่น <code>${DATE_INPUT_EXAMPLE}</code>`;
 
+            const chatPrompt = field === 'price'
+                ? '💰 โหมดแก้ไขราคา\nพิมพ์ราคาใหม่เป็นตัวเลขส่งมาในแชทได้เลยครับ เช่น 54 หรือ 54.25'
+                : `📅 โหมดแก้ไขวันที่\nพิมพ์วันที่ใหม่ส่งมาในแชทได้เลยครับ เช่น ${DATE_INPUT_EXAMPLE}`;
+
+            await ctx.answerCbQuery(field === 'price' ? 'พิมพ์ราคาใหม่ในแชทได้เลย' : 'พิมพ์วันที่ใหม่ในแชทได้เลย');
+            const promptMsg = await ctx.reply(chatPrompt, { reply_to_message_id: ctx.callbackQuery.message.message_id, ...Markup.forceReply() });
+            userStates[ctx.chat.id].promptMsgId = promptMsg.message_id;
             await updateInteractiveMessage(ctx, prompt, Markup.inlineKeyboard([
                 [Markup.button.callback('🔙 กลับรายละเอียด', `manage_view:${sessionId}:${billId}:${page}`)]
             ]));
-            await ctx.answerCbQuery();
         } catch (err) { logger.error('[Bot] Manage Edit Error: %s', err.message); }
     });
 
@@ -982,14 +1152,14 @@ function createBot(botConfig) {
             const newTag = state.tempTags[index];
             const { billId, manageContext: { sessionId, page } } = state;
 
-            const bill = await Bill.findById(billId).select('shopName tag').lean();
+            const bill = await Bill.findById(billId).select('shopName tag totalPrice timestamp').lean();
             await Bill.findByIdAndUpdate(billId, { tag: newTag.toUpperCase() });
             // Remember this correction so OCR auto-applies it next time
             if (bill?.shopName) {
                 await saveCorrection({ botName: name, shopName: bill.shopName, field: 'tag', correctedValue: newTag, originalValue: bill.tag || '' });
             }
             delete userStates[ctx.chat.id];
-            await handleManagedTagUpdateResult(ctx, sessionId, billId, page, newTag, 'callback');
+            await handleManagedTagUpdateResult(ctx, sessionId, billId, page, newTag, bill, 'callback');
             await ctx.answerCbQuery('อัปเดตหมวดหมู่แล้ว');
         } catch (err) { logger.error('[Bot] Manage Set Tag Error: %s', err.message); }
     });
@@ -1012,7 +1182,13 @@ function createBot(botConfig) {
     });
 
     bot.action('manage_noop', async (ctx) => {
-        await ctx.answerCbQuery();
+        const state = userStates[ctx.chat.id];
+        await ctx.answerCbQuery('พิมพ์ชื่อหมวดใหม่ในแชทได้เลย');
+
+        if (state?.stage === 'editing_bill' && state.field === 'tag') {
+            const promptMsg = await ctx.reply('🏷️ โหมดแก้ไขหมวดหมู่\nพิมพ์ชื่อหมวดใหม่ส่งมาในแชทได้เลยครับ เช่น ของกิน, ค่าเดินทาง, SCB', { reply_to_message_id: ctx.callbackQuery.message.message_id, ...Markup.forceReply() });
+            userStates[ctx.chat.id].promptMsgId = promptMsg.message_id;
+        }
     });
 
     bot.on('text', async (ctx) => {
@@ -1028,6 +1204,13 @@ function createBot(botConfig) {
             if (normText === 'กลับเมนูหลัก')          { delete userStates[chatId]; return ctx.reply('🏠 เมนูหลัก:', mainMenu); }
 
             if (['ยกเลิก', 'cancel', '/cancel', 'exit', 'reset', 'ล้างสถานะ'].includes(normText.toLowerCase()) || normText.toLowerCase() === 'ยกเลิก') {
+                if (state?.albumQueue?.length) {
+                    await advanceAlbumQueue(ctx, state, userStates, { skippedLabel: 'ยกเลิกรายการนี้แล้ว' });
+                    return;
+                }
+                if (state?.promptMsgId) {
+                    await ctx.telegram.deleteMessage(chatId, state.promptMsgId).catch(() => {});
+                }
                 delete userStates[chatId];
                 return ctx.reply('⚠️ ล้างสถานะการทำงานเดิมแล้วครับ คุณสามารถพิมพ์คำสั่งใหม่ได้เลย', mainMenu);
             }
@@ -1106,18 +1289,20 @@ function createBot(botConfig) {
                             update = { tag: /^[\x00-\x7F]+$/.test(rawTag) ? rawTag.toUpperCase() : rawTag };
                         }
 
-                        const billBeforeUpdate = field === 'tag'
-                            ? await Bill.findById(billId).select('shopName tag').lean()
-                            : null;
+                        const billBeforeUpdate = await Bill.findById(billId).select('shopName tag totalPrice timestamp').lean();
                         await Bill.findByIdAndUpdate(billId, update);
                         // Remember tag corrections for this shop
                         if (field === 'tag' && billBeforeUpdate?.shopName) {
                             await saveCorrection({ botName: name, shopName: billBeforeUpdate.shopName, field: 'tag', correctedValue: update.tag, originalValue: billBeforeUpdate.tag || '' });
                         }
+                        const promptMsgId = state.promptMsgId;
                         delete userStates[chatId];
 
+                        if (promptMsgId) {
+                            await ctx.telegram.deleteMessage(chatId, promptMsgId).catch(() => {});
+                        }
+
                         if (manageContext) {
-                            await ctx.deleteMessage().catch(() => {});
                             if (field === 'tag') {
                                 await handleManagedTagUpdateResult(
                                     ctx,
@@ -1125,30 +1310,69 @@ function createBot(botConfig) {
                                     billId,
                                     manageContext.page,
                                     update.tag,
+                                    billBeforeUpdate,
                                     'text',
                                     manageContext.messageId
                                 );
                             } else {
-                                await renderManageDetailById(
+                                await renderManageDetailFresh(
                                     ctx.chat.id,
-                                    manageContext.messageId,
                                     manageContext.sessionId,
                                     billId,
                                     manageContext.page,
-                                    `แก้ไข ${field} เรียบร้อยแล้ว`
+                                    formatManageEditNotice(field, billBeforeUpdate, update),
+                                    manageContext.messageId
                                 );
                             }
                             return;
                         }
 
-                        return ctx.reply(`✅ แก้ไข <b>${field}</b> เรียบร้อยแล้ว!`, { parse_mode: 'HTML', ...mainMenu });
+                        return ctx.reply(formatEditSuccessMessage(field, billBeforeUpdate, update), mainMenu);
                     }
 
-                if (text === '🗑️ ยกเลิก') { delete userStates[chatId]; return ctx.reply('ยกเลิกแล้ว', mainMenu); }
+                if (text === '🗑️ ยกเลิก') {
+                    if (state.albumQueue?.length) {
+                        await advanceAlbumQueue(ctx, state, userStates, { skippedLabel: 'ยกเลิกรายการนี้แล้ว' });
+                        return;
+                    }
+                    delete userStates[chatId];
+                    return ctx.reply('ยกเลิกแล้ว', mainMenu);
+                }
+                if (state.stage === 'confirm_incomplete_bill') {
+                    if (text === '📤 ส่งใหม่ให้ครบทุกหน้า') {
+                        if (state.albumQueue?.length) {
+                            await ctx.reply('โอเคครับ รายการนี้ขอให้ส่งใหม่ภายหลังได้เลย เดี๋ยวผมไปต่อรายการถัดไปให้ครับ');
+                            await advanceAlbumQueue(ctx, state, userStates, { skippedLabel: 'ข้ามรายการที่ต้องส่งใหม่แล้ว' });
+                            return;
+                        }
+                        delete userStates[chatId];
+                        return ctx.reply('โอเคครับ กรุณาส่งบิลใหม่ให้ครบทุกหน้าในข้อความเดียวหรืออัลบั้มเดียว แล้วผมจะอ่านให้อีกครั้ง', mainMenu);
+                    }
+
+                    if (text === '✅ บันทึกเฉพาะหน้านี้') {
+                        state.ocrReview = {
+                            ...(state.ocrReview || {}),
+                            fields: Array.isArray(state.ocrReview?.fields)
+                                ? state.ocrReview.fields.filter((field) => field !== 'document')
+                                : [],
+                            needsReview: Array.isArray(state.ocrReview?.fields)
+                                ? state.ocrReview.fields.some((field) => field !== 'document')
+                                : false
+                        };
+                        await continueBillConfirmationFlow(ctx, state, userStates, mainMenu);
+                        return;
+                    }
+
+                    return ctx.reply('เลือกได้เลยครับ: ส่งใหม่ให้ครบทุกหน้า หรือบันทึกเฉพาะหน้านี้');
+                }
+
                 if (state.stage === 'confirm_category') {
                     const rawChosen = String(text || '').trim();
+                    const normalizedChosen = rawChosen === CONFIRM_SUGGESTED_CATEGORY_BUTTON
+                        ? String(state.suggestedCategoryText || '').trim()
+                        : rawChosen;
                     // Preserve Thai names, uppercase ASCII-only tags
-                    const chosenTag = /^[\x00-\x7F]+$/.test(rawChosen) ? rawChosen.toUpperCase() : rawChosen;
+                    const chosenTag = /^[\x00-\x7F]+$/.test(normalizedChosen) ? normalizedChosen.toUpperCase() : normalizedChosen;
                     const allowedTags = new Set([
                         ...(Array.isArray(state.categoryOptions) ? state.categoryOptions : []),
                         state.suggestedCategoryText
@@ -1157,19 +1381,23 @@ function createBot(botConfig) {
                         return /^[\x00-\x7F]+$/.test(t) ? t.toUpperCase() : t;
                     }).filter(Boolean));
 
-                    if (text === '✏️ พิมพ์หมวดเอง' || text === '❌ ไม่ใช่') {
+                    if (text === MANUAL_CATEGORY_BUTTON || text === '❌ ไม่ใช่') {
                         await askManualCategory(ctx, state);
                     } else if (allowedTags.has(chosenTag)) {
                         state.tag = chosenTag;
                         if (state.ocrReview?.fields.includes('price')) {
-                            state.stage = 'confirm_price';
-                            await ctx.reply(
-                                `💰 AI แนะนำยอดเงิน: ${Number(state.price || 0).toLocaleString()} บาท\nเลือกค่าที่ต้องการใช้ได้เลยครับ`,
-                                Markup.keyboard([
-                                    [state.suggestedPriceText || String(state.price || 0), '✏️ กรอกยอดเอง'],
-                                    ['🗑️ ยกเลิก']
-                                ]).oneTime().resize()
-                            );
+                            if (state.isMultiPage) {
+                                await askManualPrice(ctx, state);
+                            } else {
+                                state.stage = 'confirm_price';
+                                await ctx.reply(
+                                    `💰 AI แนะนำยอดเงิน: ${Number(state.price || 0).toLocaleString()} บาท\nกดจำนวนเงินด้านล่างเพื่อยืนยันได้เลย\nถ้าต้องการแก้ไข ให้กด "${MANUAL_PRICE_BUTTON}" แล้วพิมพ์ตัวเลขใหม่ในแชท`,
+                                    Markup.keyboard([
+                                        [state.suggestedPriceText || String(state.price || 0), MANUAL_PRICE_BUTTON],
+                                        ['🗑️ ยกเลิก']
+                                    ]).oneTime().resize()
+                                );
+                            }
                         } else if (state.ocrReview?.fields.includes('date') || state.forceDateInput) {
                             await askDate(ctx, state);
                         } else {
@@ -1178,14 +1406,18 @@ function createBot(botConfig) {
                     } else {
                         state.tag = chosenTag;
                         if (state.ocrReview?.fields.includes('price')) {
-                            state.stage = 'confirm_price';
-                            await ctx.reply(
-                                `💰 AI แนะนำยอดเงิน: ${Number(state.price || 0).toLocaleString()} บาท\nเลือกค่าที่ต้องการใช้ได้เลยครับ`,
-                                Markup.keyboard([
-                                    [state.suggestedPriceText || String(state.price || 0), '✏️ กรอกยอดเอง'],
-                                    ['🗑️ ยกเลิก']
-                                ]).oneTime().resize()
-                            );
+                            if (state.isMultiPage) {
+                                await askManualPrice(ctx, state);
+                            } else {
+                                state.stage = 'confirm_price';
+                                await ctx.reply(
+                                    `💰 AI แนะนำยอดเงิน: ${Number(state.price || 0).toLocaleString()} บาท\nกดจำนวนเงินด้านล่างเพื่อยืนยันได้เลย\nถ้าต้องการแก้ไข ให้กด "${MANUAL_PRICE_BUTTON}" แล้วพิมพ์ตัวเลขใหม่ในแชท`,
+                                    Markup.keyboard([
+                                        [state.suggestedPriceText || String(state.price || 0), MANUAL_PRICE_BUTTON],
+                                        ['🗑️ ยกเลิก']
+                                    ]).oneTime().resize()
+                                );
+                            }
                         } else if (state.ocrReview?.fields.includes('date') || state.forceDateInput) {
                             await askDate(ctx, state);
                         } else {
@@ -1198,14 +1430,18 @@ function createBot(botConfig) {
                     if (!chosenTag) return ctx.reply('กรุณาพิมพ์ชื่อหมวดหมู่ก่อนครับ');
                     state.tag = chosenTag;
                     if (state.ocrReview?.fields.includes('price')) {
-                        await ctx.reply(
-                            `💰 AI แนะนำยอดเงิน: ${Number(state.price || 0).toLocaleString()} บาท\nเลือกค่าที่ต้องการใช้ได้เลยครับ`,
-                            Markup.keyboard([
-                                [state.suggestedPriceText || String(state.price || 0), '✏️ กรอกยอดเอง'],
-                                ['🗑️ ยกเลิก']
-                            ]).oneTime().resize()
-                        );
-                        state.stage = 'confirm_price';
+                        if (state.isMultiPage) {
+                            await askManualPrice(ctx, state);
+                        } else {
+                            await ctx.reply(
+                                `💰 AI แนะนำยอดเงิน: ${Number(state.price || 0).toLocaleString()} บาท\nกดจำนวนเงินด้านล่างเพื่อยืนยันได้เลย\nถ้าต้องการแก้ไข ให้กด "${MANUAL_PRICE_BUTTON}" แล้วพิมพ์ตัวเลขใหม่ในแชท`,
+                                Markup.keyboard([
+                                    [state.suggestedPriceText || String(state.price || 0), MANUAL_PRICE_BUTTON],
+                                    ['🗑️ ยกเลิก']
+                                ]).oneTime().resize()
+                            );
+                            state.stage = 'confirm_price';
+                        }
                     } else if (state.ocrReview?.fields.includes('date') || state.forceDateInput) {
                         await askDate(ctx, state);
                     } else {
@@ -1215,7 +1451,7 @@ function createBot(botConfig) {
                     if (text === state.suggestedPriceText || text === '✅ ใช่') {
                         if (state.ocrReview?.fields.includes('date') || state.forceDateInput) await askDate(ctx, state);
                         else await finalizeBill(ctx, state, userStates, mainMenu);
-                    } else if (text === '✏️ กรอกยอดเอง' || text === '❌ ไม่ใช่') {
+                    } else if (text === MANUAL_PRICE_BUTTON || text === '❌ ไม่ใช่') {
                         await askManualPrice(ctx, state);
                     } else {
                         const p = parsePriceInput(text);
@@ -1239,9 +1475,9 @@ function createBot(botConfig) {
                         await finalizeBill(ctx, state, userStates, mainMenu);
                     } else if (text === state.suggestedDateText || text === '✅ ใช่') {
                         await finalizeBill(ctx, state, userStates, mainMenu);
-                    } else if (text === '✏️ กรอกวันที่เอง' || text === '❌ ไม่ใช่') {
+                    } else if (text === MANUAL_DATE_BUTTON || text === '❌ ไม่ใช่') {
                         state.stage = 'manual_date';
-                        return ctx.reply(`📅 กรุณาพิมพ์วันที่ใหม่ เช่น ${DATE_INPUT_EXAMPLE}`);
+                        return ctx.reply(`📅 โหมดแก้ไขวันที่\nกรุณาพิมพ์วันที่ใหม่ในแชท เช่น ${DATE_INPUT_EXAMPLE}`);
                     } else {
                         const d = parseDate(text);
                         if (!d) return ctx.reply(`รูปแบบผิด (${DATE_INPUT_EXAMPLE})`);
@@ -1269,88 +1505,29 @@ function createBot(botConfig) {
 
             const aiIntent = await parseUserIntent(text, { botName: name });
             if (aiIntent && aiIntent.startDate && aiIntent.endDate) {
-                let extraQuery = {};
+                const searchPlan = await buildSearchExecutionPlan(text, aiIntent, { botName: name });
+                if (searchPlan?.action === 'clarify') {
+                    await ctx.telegram.editMessageText(
+                        chatId,
+                        loadingMsg.message_id,
+                        undefined,
+                        `🤔 ${searchPlan.clarification_message}`,
+                        { parse_mode: 'HTML' }
+                    );
+                    return;
+                }
+
+                if (searchPlan?.action === 'filter_tag' && searchPlan.tag) {
+                    aiIntent.tag = searchPlan.tag.toUpperCase();
+                }
+
+                const plannedSearch = buildSearchArtifactsFromPlan(searchPlan);
+                let extraQuery = { ...plannedSearch.extraQuery };
                 let resolvedTargetLabel = '';
                 let resolvedItemLabel = '';
-                let searchMatchExplanation = '';
-
-                if (!aiIntent.tag && aiIntent.search_term) {
-                    if (aiIntent.resolved_entity_type === 'tag' && aiIntent.resolved_entity_value) {
-                        aiIntent.tag = aiIntent.resolved_entity_value.toUpperCase();
-                    } else if (aiIntent.resolved_entity_type === 'shop' && aiIntent.resolved_entity_value && aiIntent.search_field !== 'item') {
-                        // Use contains regex (not ^exact$) so "makro" matches "Makro Thailand", "MAKRO", etc.
-                        // Also include ocrText fallback in case shopName was parsed differently
-                        const shopRegex = buildContainsRegex(aiIntent.resolved_entity_value);
-                        extraQuery.$or = [{ shopName: shopRegex }, { ocrText: shopRegex }];
-                        resolvedTargetLabel = aiIntent.resolved_entity_value;
-                    } else if (aiIntent.search_field === 'item') {
-                        // User explicitly asked by line item — skip shop scoring entirely
-                        const regex = buildContainsRegex(aiIntent.search_term);
-                        extraQuery.$or = [{ items: regex }, { ocrText: regex }];
-                        resolvedItemLabel = aiIntent.search_term;
-                        aiIntent.fuzzyMatchNote = `🔍 ค้นหาในรายการสินค้า: <b>${aiIntent.search_term}</b>`;
-                    } else if (aiIntent.search_field === 'shop') {
-                        // User explicitly asked by shop name — contains match + ocrText fallback
-                        const regex = buildContainsRegex(aiIntent.search_term);
-                        extraQuery.$or = [{ shopName: regex }, { ocrText: regex }];
-                        resolvedTargetLabel = aiIntent.search_term;
-                        aiIntent.fuzzyMatchNote = `🔍 ค้นหาในชื่อร้าน: <b>${aiIntent.search_term}</b>`;
-                    } else if (Array.isArray(aiIntent.entity_suggestions) && aiIntent.entity_suggestions.length > 0) {
-                        const regex = buildContainsRegex(aiIntent.search_term);
-                        extraQuery.$or = [
-                            { shopName: regex },
-                            { items: regex },
-                            { ocrText: regex }
-                        ];
-                        const suggestionText = aiIntent.entity_suggestions
-                            .slice(0, 3)
-                            .map((entry) => `${entry.type === 'tag' ? 'หมวด' : 'ร้าน'}: <b>${entry.value}</b>`)
-                            .join(' • ');
-                        searchMatchExplanation = `🤖 AI ยังไม่ฟันธง จึงค้นหาตามคำตรง ๆ และมีตัวเลือกใกล้เคียง: ${suggestionText}`;
-                    } else {
-                        const resolvedSearch = await resolveSearchRequest(aiIntent.search_term, { preferredField: aiIntent.search_field });
-                        const topSuggestion = resolvedSearch.suggestions?.[0] || null;
-                        searchMatchExplanation = resolvedSearch.explanation || '';
-
-                        if (resolvedSearch.mode === 'resolved') {
-                            if (resolvedSearch.type === 'tag') {
-                                aiIntent.tag = resolvedSearch.value.toUpperCase();
-                                aiIntent.fuzzyMatchNote = `🔍 ใกล้เคียงกับหมวด: <b>${resolvedSearch.value}</b>`;
-                            } else if (resolvedSearch.type === 'shop') {
-                                const shopRegex = buildContainsRegex(resolvedSearch.value);
-                                extraQuery.$or = [{ shopName: shopRegex }, { ocrText: shopRegex }];
-                                resolvedTargetLabel = resolvedSearch.value;
-                                aiIntent.fuzzyMatchNote = `🔍 ใกล้เคียงกับร้าน: <b>${resolvedSearch.value}</b>`;
-                            } else {
-                                extraQuery.$or = [
-                                    { items: resolvedSearch.regex },
-                                    { ocrText: resolvedSearch.regex }
-                                ];
-                                resolvedItemLabel = resolvedSearch.value;
-                                if (topSuggestion && topSuggestion.value && normalizeEntityText(topSuggestion.value) !== normalizeEntityText(aiIntent.search_term)) {
-                                    aiIntent.fuzzyMatchNote = `🔍 ใกล้เคียงกับรายการ: <b>${resolvedSearch.value}</b>`;
-                                }
-                            }
-                        } else {
-                            if (resolvedSearch.type === 'shop') {
-                                extraQuery.$or = [{ shopName: resolvedSearch.regex }, { ocrText: resolvedSearch.regex }];
-                                resolvedTargetLabel = aiIntent.search_term;
-                            } else {
-                                extraQuery.$or = [
-                                    { items: resolvedSearch.regex },
-                                    { ocrText: resolvedSearch.regex }
-                                ];
-                                resolvedItemLabel = aiIntent.search_term;
-                            }
-
-                            if (topSuggestion?.type === 'tag' && topSuggestion.value) {
-                                aiIntent.fuzzyMatchNote = `🔍 พบคำใกล้เคียงในหมวด: <b>${topSuggestion.value}</b>`;
-                            } else if (topSuggestion?.type === 'shop' && topSuggestion.value) {
-                                aiIntent.fuzzyMatchNote = `🔍 พบคำใกล้เคียงในร้าน: <b>${topSuggestion.value}</b>`;
-                            }
-                        }
-                    }
-                }
+                let searchMatchExplanation = plannedSearch.searchMatchExplanation || '';
+                resolvedTargetLabel = plannedSearch.resolvedTargetLabel || '';
+                resolvedItemLabel = plannedSearch.resolvedItemLabel || '';
 
                 if (aiIntent.min_price !== null || aiIntent.max_price !== null) {
                     extraQuery.totalPrice = {};
@@ -1369,7 +1546,7 @@ function createBot(botConfig) {
                     endDate: report.endDate,
                     filterType,
                     tag: aiIntent.tag || null,
-                    shopName: resolvedTargetLabel || null,
+                    shopLabel: resolvedTargetLabel || null,
                     label: aiIntent.summary,
                     extraQuery,
                     sortOption,
@@ -1495,7 +1672,15 @@ function createBot(botConfig) {
                     await sendReportFollowUp(chatId, report, filterType, `Summary: ${aiIntent.summary}`, followUpQuery, sortOption, manageSessionId);
                 }, 'Deferred AI follow-up failed');
             } else {
-                await ctx.telegram.deleteMessage(chatId, loadingMsg.message_id).catch(() => {});
+                await ctx.telegram.editMessageText(
+                    chatId,
+                    loadingMsg.message_id,
+                    undefined,
+                    '🤔 ยังตีความคำขอนี้ไม่ชัดเจนครับ ลองพิมพ์แบบนี้ได้ เช่น "ดูบิลร้าน Lotus เดือนนี้", "สรุปยอดวันนี้", หรือ "หารายการที่มีคำว่า กาแฟ"',
+                    { parse_mode: 'HTML' }
+                ).catch(async () => {
+                    await ctx.reply('🤔 ยังตีความคำขอนี้ไม่ชัดเจนครับ ลองพิมพ์แบบนี้ได้ เช่น "ดูบิลร้าน Lotus เดือนนี้", "สรุปยอดวันนี้", หรือ "หารายการที่มีคำว่า กาแฟ"');
+                });
             }
         } catch (error) {
             logger.error('[Bot] Text handler error: %s', error.stack);
@@ -1536,6 +1721,13 @@ function createBot(botConfig) {
         try {
             const field = ctx.match[1];
             const id = ctx.match[2];
+
+            // Delete any lingering forceReply prompt so Telegram re-scrolls fresh
+            const prevStateField = userStates[ctx.chat.id];
+            if (prevStateField?.promptMsgId) {
+                await ctx.telegram.deleteMessage(ctx.chat.id, prevStateField.promptMsgId).catch(() => {});
+            }
+
             userStates[ctx.chat.id] = { stage: 'editing_bill', billId: id, field, messageId: ctx.callbackQuery.message.message_id };
             
             if (field === 'tag') {
@@ -1544,12 +1736,24 @@ function createBot(botConfig) {
                 userStates[ctx.chat.id].tagsOptions = tags;
                 const buttons = tags.map((t, i) => Markup.button.callback(t, `set_tag:${i}`));
                 const keyboard = Markup.inlineKeyboard(buttons, { columns: 2 });
+                await ctx.answerCbQuery('พิมพ์หมวดใหม่ในแชทได้เลย');
+                const tagPromptMsg = await ctx.reply('🏷️ โหมดแก้ไขหมวดหมู่\nเลือกหมวดจากปุ่มได้เลย หรือพิมพ์ชื่อหมวดใหม่ส่งมาในแชทครับ', { reply_to_message_id: ctx.callbackQuery.message.message_id, ...Markup.forceReply() });
+                userStates[ctx.chat.id].promptMsgId = tagPromptMsg.message_id;
                 await ctx.editMessageCaption('🏷️ <b>เลือกหมวดหมู่ใหม่:</b> หรือพิมพ์ชื่อใหม่ส่งมาได้เลยครับ', { parse_mode: 'HTML', ...keyboard });
             } else {
                 const fieldName = field === 'price' ? 'ราคา (บาท)' : `วันที่ (เช่น ${DATE_INPUT_EXAMPLE})`;
+                await ctx.answerCbQuery(field === 'price' ? 'พิมพ์ราคาใหม่ในแชทได้เลย' : 'พิมพ์วันที่ใหม่ในแชทได้เลย');
+                const fieldPromptMsg = await ctx.reply(
+                    field === 'price'
+                        ? '💰 โหมดแก้ไขราคา\nพิมพ์ราคาใหม่เป็นตัวเลขส่งมาในแชทได้เลยครับ เช่น 54 หรือ 54.25'
+                        : `📅 โหมดแก้ไขวันที่\nพิมพ์วันที่ใหม่ส่งมาในแชทได้เลยครับ เช่น ${DATE_INPUT_EXAMPLE}`,
+                    { reply_to_message_id: ctx.callbackQuery.message.message_id, ...Markup.forceReply() }
+                );
+                userStates[ctx.chat.id].promptMsgId = fieldPromptMsg.message_id;
                 await ctx.editMessageCaption(`📝 <b>พิมพ์${fieldName}</b> ใหม่ส่งมาให้หน่อยครับ:`, { parse_mode: 'HTML' });
+                return;
             }
-            await ctx.answerCbQuery();
+            return;
         } catch (err) { logger.error('[Bot] Edit Field Error: %s', err.message); }
     });
 
@@ -1564,7 +1768,7 @@ function createBot(botConfig) {
             const newTag = state.tagsOptions[index];
             const id = state.billId;
             
-            const bill = await Bill.findById(id).select('shopName tag').lean();
+            const bill = await Bill.findById(id).select('shopName tag totalPrice timestamp').lean();
             await Bill.findByIdAndUpdate(id, { tag: newTag.toUpperCase() });
             // Remember this correction
             if (bill?.shopName) {
@@ -1573,6 +1777,7 @@ function createBot(botConfig) {
             delete userStates[ctx.chat.id];
             await ctx.editMessageCaption(`✅ <b>อัปเดตเรียบร้อย!</b>\nหมวดหมู่ใหม่: <b>${newTag.toUpperCase()}</b>`, { parse_mode: 'HTML', reply_markup: null });
             await ctx.answerCbQuery();
+            await ctx.reply(formatEditSuccessMessage('tag', bill, { tag: newTag.toUpperCase() }));
         } catch (err) { logger.error('[Bot] Set Tag Error: %s', err.message); }
     });
 

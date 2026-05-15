@@ -55,6 +55,19 @@ const THAI_MONTH_PATTERN = Array.from(THAI_MONTH_LOOKUP.keys())
     .sort((a, b) => b.length - a.length)
     .map(escapeRegex)
     .join('|');
+const BILL_QUERY_SCHEMA = [
+    'Collection: bills',
+    '- botName: string (active bot identifier)',
+    '- confirmed: boolean (only confirmed bills should be searched)',
+    '- shopName: string|null (merchant/store name)',
+    '- items: string|null (OCR-extracted line items or summary text)',
+    '- tag: string|null (category or bank tag, usually uppercase)',
+    '- ocrText: string|null (full OCR text for loose text matching)',
+    '- totalPrice: number (bill amount in THB)',
+    '- timestamp: date (bill date on the receipt)',
+    '- createdAt: date (record creation date)',
+    '- imageUrl/imageUrls/imagePath: media only, not useful for semantic search'
+];
 
 // Configure Retry
 axiosRetry(axios, { 
@@ -243,6 +256,333 @@ function getBangkokDateContext() {
         todayStr,
         endOfYearStr
     };
+}
+
+function buildBillSchemaPrompt(memory = {}) {
+    const sections = [
+        'Queryable data schema:',
+        ...BILL_QUERY_SCHEMA
+    ];
+
+    if (Array.isArray(memory.knownTags) && memory.knownTags.length > 0) {
+        sections.push(`Known tags: ${memory.knownTags.slice(0, 40).join(', ')}`);
+    }
+
+    if (Array.isArray(memory.shopNames) && memory.shopNames.length > 0) {
+        sections.push(`Known shops: ${memory.shopNames.slice(0, 50).join(', ')}`);
+    }
+
+    if (Array.isArray(memory.examples) && memory.examples.length > 0) {
+        sections.push(
+            `Recent examples:\n${memory.examples
+                .slice(0, 12)
+                .map((entry) => `- shop: ${entry.shopName || '-'} | tag: ${entry.tag || '-'} | items: ${entry.items || '-'}`)
+                .join('\n')}`
+        );
+    }
+
+    return sections.join('\n');
+}
+
+function buildSchemaAwareDefaultIntent(userMessage, knownTags, context) {
+    const rawMessage = String(userMessage || '').trim();
+    if (!rawMessage) return null;
+
+    const tag = extractKnownTag(rawMessage, knownTags);
+    const extractedSearchTerm = !tag ? extractSearchTerm(rawMessage, knownTags) : null;
+    const normalizedSearchTerm = String(extractedSearchTerm || rawMessage)
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const fallbackIntent = {
+        startDate: BILL_HISTORY_START,
+        endDate: context.endOfYearStr,
+        tag,
+        search_term: normalizedSearchTerm || null,
+        search_field: detectSearchFieldHint(rawMessage),
+        resolved_entity_type: null,
+        resolved_entity_value: null,
+        filter_type: inferFilterType(normalizeMessage(rawMessage)),
+        min_price: null,
+        min_price_op: null,
+        max_price: null,
+        max_price_op: null,
+        sort_by_price: null,
+        query_type: 'view',
+        summary: ''
+    };
+
+    return sanitizeIntent(fallbackIntent, rawMessage, knownTags, context, { useHeuristicRecovery: true });
+}
+
+function buildDefaultSearchPlanFromIntent(intent) {
+    if (!intent) {
+        return {
+            action: 'none',
+            tag: null,
+            search_term: null,
+            search_fields: [],
+            resolved_label: null,
+            explanation: '',
+            clarification_message: null,
+            suggestions: []
+        };
+    }
+
+    if (intent.tag) {
+        return {
+            action: 'filter_tag',
+            tag: String(intent.tag).trim().toUpperCase(),
+            search_term: null,
+            search_fields: [],
+            resolved_label: String(intent.tag).trim().toUpperCase(),
+            explanation: '',
+            clarification_message: null,
+            suggestions: []
+        };
+    }
+
+    if (intent.resolved_entity_type === 'tag' && intent.resolved_entity_value) {
+        return {
+            action: 'filter_tag',
+            tag: String(intent.resolved_entity_value).trim().toUpperCase(),
+            search_term: null,
+            search_fields: [],
+            resolved_label: String(intent.resolved_entity_value).trim().toUpperCase(),
+            explanation: '',
+            clarification_message: null,
+            suggestions: []
+        };
+    }
+
+    if (intent.resolved_entity_type === 'shop' && intent.resolved_entity_value && intent.search_field !== 'item') {
+        return {
+            action: 'search_shop',
+            tag: null,
+            search_term: String(intent.resolved_entity_value).trim(),
+            search_fields: ['shopName', 'ocrText'],
+            resolved_label: String(intent.resolved_entity_value).trim(),
+            explanation: '',
+            clarification_message: null,
+            suggestions: []
+        };
+    }
+
+    if (!intent.search_term) {
+        return {
+            action: 'none',
+            tag: null,
+            search_term: null,
+            search_fields: [],
+            resolved_label: null,
+            explanation: '',
+            clarification_message: null,
+            suggestions: []
+        };
+    }
+
+    if (intent.search_field === 'shop') {
+        return {
+            action: 'search_shop',
+            tag: null,
+            search_term: intent.search_term,
+            search_fields: ['shopName', 'ocrText'],
+            resolved_label: intent.search_term,
+            explanation: '',
+            clarification_message: null,
+            suggestions: []
+        };
+    }
+
+    if (intent.search_field === 'item') {
+        return {
+            action: 'search_item',
+            tag: null,
+            search_term: intent.search_term,
+            search_fields: ['items', 'ocrText'],
+            resolved_label: intent.search_term,
+            explanation: '',
+            clarification_message: null,
+            suggestions: []
+        };
+    }
+
+    return {
+        action: 'search_mixed',
+        tag: null,
+        search_term: intent.search_term,
+        search_fields: ['shopName', 'items', 'ocrText'],
+        resolved_label: intent.search_term,
+        explanation: '',
+        clarification_message: null,
+        suggestions: []
+    };
+}
+
+function sanitizeSearchPlan(plan, intent) {
+    const fallbackPlan = buildDefaultSearchPlanFromIntent(intent);
+    const allowedActions = new Set(['none', 'filter_tag', 'search_shop', 'search_item', 'search_mixed', 'clarify']);
+    const allowedFields = new Set(['shopName', 'items', 'ocrText']);
+    const action = allowedActions.has(plan?.action) ? plan.action : fallbackPlan.action;
+    const cleanText = (value) => (typeof value === 'string' && value.trim() ? value.trim() : null);
+    const searchFields = Array.isArray(plan?.search_fields)
+        ? [...new Set(plan.search_fields.filter((field) => allowedFields.has(field)))]
+        : fallbackPlan.search_fields;
+    const suggestions = Array.isArray(plan?.suggestions)
+        ? plan.suggestions
+            .map((value) => cleanText(value))
+            .filter(Boolean)
+            .slice(0, 3)
+        : [];
+
+    const sanitized = {
+        action,
+        tag: cleanText(plan?.tag),
+        search_term: cleanText(plan?.search_term),
+        search_fields: searchFields,
+        resolved_label: cleanText(plan?.resolved_label),
+        explanation: cleanText(plan?.explanation) || '',
+        clarification_message: cleanText(plan?.clarification_message),
+        suggestions
+    };
+
+    if (sanitized.action === 'clarify') {
+        if (!sanitized.clarification_message) {
+            sanitized.clarification_message = suggestions.length > 0
+                ? `ขอถามเพิ่มนิดครับ หมายถึง ${suggestions.join(' / ')} ใช่ไหม`
+                : 'ขอรายละเอียดเพิ่มอีกนิดครับ เพื่อให้ค้นหาได้ตรงขึ้น';
+        }
+        sanitized.tag = null;
+        sanitized.search_term = null;
+        sanitized.search_fields = [];
+        sanitized.resolved_label = null;
+        return sanitized;
+    }
+
+    if (sanitized.action === 'filter_tag') {
+        const normalizedTag = sanitized.tag || fallbackPlan.tag;
+        if (!normalizedTag) return fallbackPlan;
+        return {
+            ...sanitized,
+            tag: normalizedTag.toUpperCase(),
+            search_term: null,
+            search_fields: [],
+            resolved_label: sanitized.resolved_label || normalizedTag.toUpperCase()
+        };
+    }
+
+    const effectiveTerm = sanitized.search_term || fallbackPlan.search_term;
+    if (!effectiveTerm && action !== 'none') {
+        return fallbackPlan;
+    }
+
+    if (sanitized.action === 'search_shop') {
+        return {
+            ...sanitized,
+            tag: null,
+            search_term: effectiveTerm,
+            search_fields: sanitized.search_fields.length > 0 ? sanitized.search_fields : ['shopName', 'ocrText'],
+            resolved_label: sanitized.resolved_label || effectiveTerm
+        };
+    }
+
+    if (sanitized.action === 'search_item') {
+        return {
+            ...sanitized,
+            tag: null,
+            search_term: effectiveTerm,
+            search_fields: sanitized.search_fields.length > 0 ? sanitized.search_fields : ['items', 'ocrText'],
+            resolved_label: sanitized.resolved_label || effectiveTerm
+        };
+    }
+
+    if (sanitized.action === 'search_mixed') {
+        return {
+            ...sanitized,
+            tag: null,
+            search_term: effectiveTerm,
+            search_fields: sanitized.search_fields.length > 0 ? sanitized.search_fields : ['shopName', 'items', 'ocrText'],
+            resolved_label: sanitized.resolved_label || effectiveTerm
+        };
+    }
+
+    return action === 'none' ? fallbackPlan : sanitized;
+}
+
+async function buildSearchExecutionPlan(userMessage, intent, options = {}) {
+    const fallbackPlan = buildDefaultSearchPlanFromIntent(intent);
+    if (!intent) return fallbackPlan;
+
+    const hasSearchTarget = Boolean(intent.tag || intent.search_term || intent.resolved_entity_value);
+    if (!hasTextAiConfig() || !hasSearchTarget) {
+        return fallbackPlan;
+    }
+
+    const context = getBangkokDateContext();
+    const memory = await getIntentMemory(options.botName);
+    const schemaPrompt = buildBillSchemaPrompt(memory);
+    const systemPrompt = `You are a strict query planner for a Thai bill-search backend.
+Today is ${context.todayStr} (Bangkok time).
+
+${schemaPrompt}
+
+You must choose only one allowed action:
+- "none": no text search needed
+- "filter_tag": exact category/tag filter
+- "search_shop": search merchant/store fields only
+- "search_item": search line-item/product fields only
+- "search_mixed": search multiple safe text fields when still useful
+- "clarify": ask the user a follow-up instead of guessing
+
+Allowed search fields: shopName, items, ocrText
+
+Rules:
+- Never output raw MongoDB.
+- Prefer "filter_tag" when the target clearly maps to a known tag.
+- Prefer "search_shop" for store names.
+- Prefer "search_item" for products or line items.
+- Use "search_mixed" only when ambiguity remains but broad text search is still safe.
+- Use "clarify" when confidence is too low and a wrong search would likely mislead the user.
+- Keep explanation and clarification_message short Thai.
+
+Return JSON only:
+{
+  "action":"none|filter_tag|search_shop|search_item|search_mixed|clarify",
+  "tag":"string|null",
+  "search_term":"string|null",
+  "search_fields":["shopName|items|ocrText"],
+  "resolved_label":"string|null",
+  "explanation":"short thai string",
+  "clarification_message":"short thai string|null",
+  "suggestions":["string"]
+}`;
+
+    const userPrompt = JSON.stringify({
+        userMessage,
+        intent: {
+            startDate: intent.startDate,
+            endDate: intent.endDate,
+            tag: intent.tag || null,
+            search_term: intent.search_term || null,
+            search_field: intent.search_field || null,
+            resolved_entity_type: intent.resolved_entity_type || null,
+            resolved_entity_value: intent.resolved_entity_value || null,
+            filter_type: intent.filter_type || 'timestamp',
+            query_type: intent.query_type || 'view'
+        }
+    });
+
+    try {
+        const content = await requestTextAi([
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt }
+        ], { responseFormat: { type: 'json_object' }, temperature: 0.1 });
+
+        return sanitizeSearchPlan(JSON.parse(content), intent);
+    } catch (error) {
+        logger.warn('[AI] Search planner failed: %s', error.message);
+        return fallbackPlan;
+    }
 }
 
 // Tiny fallback only when LLM is unavailable; normal flow should rely on LLM output.
@@ -940,17 +1280,11 @@ async function resolveSearchTermWithAI(userMessage, intent, memory, context) {
     const tagList = memory.knownTags.slice(0, 40);
     const examples = memory.examples.slice(0, 12);
 
+    const schemaPrompt = buildBillSchemaPrompt(memory);
     const systemPrompt = `You resolve ambiguous Thai bill-search entities.
 Today is ${context.todayStr} (Bangkok time).
 
-Known tags:
-${tagList.length > 0 ? tagList.join(', ') : 'none'}
-
-Known shop names:
-${shopList.length > 0 ? shopList.join('\n') : 'none'}
-
-Recent examples:
-${examples.length > 0 ? examples.map((entry) => `- shop: ${entry.shopName || '-'} | tag: ${entry.tag || '-'} | items: ${entry.items || '-'}`).join('\n') : 'none'}
+${schemaPrompt}
 
 Rules:
 - Resolve the user's intended entity from their natural phrase.
@@ -1026,8 +1360,7 @@ async function parseUserIntent(userMessage, options = {}) {
     let safeIntent = null;
 
     if (hasTextAiConfig()) {
-        const tagContext = knownTags.length > 0 ? `Known Tags: ${knownTags.join(', ')}.` : "";
-        const shopContext = memory.shopNames.length > 0 ? `Known Shops: ${memory.shopNames.slice(0, 50).join(', ')}.` : "";
+        const schemaPrompt = buildBillSchemaPrompt(memory);
         
         // Pre-calculated reference dates (Bangkok time, UTC+7)
     const yesterdayStr = formatUtcDate(addUtcDays(context.todayDate, -1));
@@ -1036,7 +1369,9 @@ async function parseUserIntent(userMessage, options = {}) {
     const lastMonthEndStr = formatUtcDate(new Date(Date.UTC(context.todayDate.getUTCFullYear(), context.todayDate.getUTCMonth(), 0)));
     const thisMonthStartStr = formatUtcDate(new Date(Date.UTC(context.todayDate.getUTCFullYear(), context.todayDate.getUTCMonth(), 1)));
 
-    const systemPrompt = `Thai accounting AI. Parse financial report requests. Today=${context.todayStr} (UTC+7). ${tagContext} ${shopContext}
+    const systemPrompt = `Thai accounting AI. Parse financial report requests. Today=${context.todayStr} (UTC+7).
+
+${schemaPrompt}
 
 REF DATES: yesterday=${yesterdayStr}, 3d_ago=${threeDaysAgoStr}, last_mo=${lastMonthStartStr}~${lastMonthEndStr}, this_mo_start=${thisMonthStartStr}
 
@@ -1098,7 +1433,12 @@ JSON only:
     }
 
     const fallbackIntent = buildFallbackIntent(userMessage, knownTags, context);
-    return fallbackIntent ? sanitizeIntent(fallbackIntent, userMessage, knownTags, context, { useHeuristicRecovery: true }) : null;
+    if (fallbackIntent) {
+        return sanitizeIntent(fallbackIntent, userMessage, knownTags, context, { useHeuristicRecovery: true });
+    }
+
+    logger.info('[AI] Falling back to schema-aware broad search for message: %s', userMessage);
+    return buildSchemaAwareDefaultIntent(userMessage, knownTags, context);
 }
 
 function looksLikeFinancialQuery(text) {
@@ -1142,4 +1482,4 @@ Answer in Thai. Be concise. Use bold/**/ and emojis. No JSON. Name specific shop
     }
 }
 
-module.exports = { parseUserIntent, looksLikeFinancialQuery, generateFinancialInsights };
+module.exports = { parseUserIntent, looksLikeFinancialQuery, generateFinancialInsights, buildSearchExecutionPlan };

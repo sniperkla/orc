@@ -12,13 +12,52 @@ const MAX_SAMPLE_REFERENCES = 6;
 const SAMPLE_TAG_CONFIDENCE_THRESHOLD = 0.55;
 const GENERIC_BANK_TAGS = new Set(['SCB', 'KBANK', 'KRUNGTHAI', 'BBL', 'TTB', 'UOB']);
 
-// Reasoning budgets for Gemini Flash Lite via OpenRouter
-// OCR: high — must handle BE/CE years, handwriting, multi-page grand totals
-// Classify: medium — must reason about page continuity and subtotals
-// Tag resolver: none — simple visual similarity match, speed > depth
-const REASONING_BUDGET_OCR      = 2048;
-const REASONING_BUDGET_CLASSIFY = 1024;
-const REASONING_BUDGET_TAG      = 0;    // disabled
+const OCR_OUTPUT_MAX_TOKENS = 420;
+const CLASSIFY_OUTPUT_MAX_TOKENS = 160;
+const REASONING_BUDGET_TAG = 0;
+
+function getOcrReasoningBudget(buffers, userCaption = '') {
+    const imageCount = Array.isArray(buffers) ? buffers.length : 1;
+    const hasCaptionHint = Boolean(String(userCaption || '').trim());
+
+    if (imageCount > 1) return 768;
+    if (hasCaptionHint) return 384;
+    return 256;
+}
+
+function getClassifyReasoningBudget(buffers) {
+    const imageCount = Array.isArray(buffers) ? buffers.length : 0;
+    if (imageCount >= 6) return 256;
+    if (imageCount >= 3) return 192;
+    return 128;
+}
+
+const OCR_SYSTEM_PROMPT = `You are a Thai receipt OCR assistant. Return exactly one JSON object.
+
+Rules:
+- Extract: shop, items, tag, price, date, raw_date_text, calendar_type, confidence_score, is_receipt_like, rejection_reason, document_completeness, missing_pages_suspected, needs_review, uncertain_fields, confirmation_message, bill_type, reasoning, suggestions.
+- Date format must be DD/MM/YYYY HH:mm in Gregorian AD. If time is missing, use 00:00.
+- Always copy the visible date text into raw_date_text before any conversion.
+- Convert Thai Buddhist Era years to AD by subtracting 543.
+- For 2-digit years: 43-99 means BE shorthand, 00-42 means AD shorthand.
+- If date is missing or unclear, set date=null, needs_review=true, and include "date" in uncertain_fields.
+- Use only the printed grand total. Never sum line items yourself.
+- For multi-page documents, return ONE JSON for the whole document and use only the final total from the LAST page.
+- If price is unclear, set needs_review=true and include "price" in uncertain_fields.
+- If the page looks incomplete, mark document_completeness as missing_previous_page, missing_next_page, or incomplete_or_unclear; set missing_pages_suspected=true; include "document" in uncertain_fields.
+- Items must be the top 3-5 item/service names exactly as printed, joined by ", ".
+- Match tag to a known category when it clearly fits; otherwise suggest a descriptive Thai category.
+- Return JSON only.`;
+
+const CLASSIFY_SYSTEM_PROMPT = `You group uploaded images into receipt/document sets.
+
+Rules:
+- Prefer merging consecutive pages unless clearly different transactions.
+- If exactly 2 images, default to one merged group unless obviously different.
+- Bank slips / PromptPay slips are standalone.
+- Merge when a page looks like a continuation, has no final total, or only has a subtotal/page total.
+- Split only when one document clearly ends with a final grand total and the next image is a different transaction.
+- Return JSON only: {"groups":[[...],[...]],"reasoning":"..."}`;
 
 /**
  * Compress a buffer for OCR: resize to max 1536px, JPEG quality 85.
@@ -156,10 +195,16 @@ function normalizeOcrPayload(payload) {
     const confidenceScore = typeof normalized.confidence_score === 'number'
         ? normalized.confidence_score
         : null;
+    const documentCompleteness = typeof normalized.document_completeness === 'string'
+        ? normalized.document_completeness.trim().toLowerCase()
+        : 'complete';
+    const missingPagesSuspected = normalized.missing_pages_suspected === true;
     normalized.is_receipt_like = normalized.is_receipt_like !== false;
     normalized.rejection_reason = typeof normalized.rejection_reason === 'string'
         ? normalized.rejection_reason.trim()
         : '';
+    normalized.document_completeness = documentCompleteness || 'complete';
+    normalized.missing_pages_suspected = missingPagesSuspected;
 
     normalized.uncertain_fields = normalizedUncertainFields;
     normalized.suggestions = normalizedSuggestions;
@@ -191,11 +236,16 @@ function normalizeOcrPayload(payload) {
         ...suggestionFields
     ])];
 
+    const hasDocumentConcern = missingPagesSuspected || ['missing_previous_page', 'missing_next_page', 'incomplete_or_unclear'].includes(normalized.document_completeness);
+    if (hasDocumentConcern && !mergedUncertainFields.includes('document')) {
+        mergedUncertainFields.push('document');
+    }
+
     if (!normalized.date && !mergedUncertainFields.includes('date')) {
         mergedUncertainFields.push('date');
     }
 
-    const reviewTargetFields = new Set(['date', 'calendar_year', 'year', 'raw_date_text', 'price', 'total', 'totalprice', 'amount']);
+    const reviewTargetFields = new Set(['date', 'calendar_year', 'year', 'raw_date_text', 'price', 'total', 'totalprice', 'amount', 'document', 'document_completeness', 'missing_pages', 'page_continuity', 'continuation']);
     const targetedUncertainFields = mergedUncertainFields.filter((field) => reviewTargetFields.has(field));
 
     normalized.uncertain_fields = targetedUncertainFields;
@@ -206,7 +256,15 @@ function normalizeOcrPayload(payload) {
     );
 
     if (normalized.needs_review && !normalized.confirmation_message) {
-        if (targetedUncertainFields.includes('date') || targetedUncertainFields.includes('calendar_year') || targetedUncertainFields.includes('year') || targetedUncertainFields.includes('raw_date_text')) {
+        if (targetedUncertainFields.includes('document') || targetedUncertainFields.includes('document_completeness') || targetedUncertainFields.includes('missing_pages') || targetedUncertainFields.includes('page_continuity') || targetedUncertainFields.includes('continuation')) {
+            if (normalized.document_completeness === 'missing_previous_page') {
+                normalized.confirmation_message = 'บิลนี้ดูเหมือนเป็นหน้าต่อจากหน้าก่อนหน้า กรุณาส่งบิลใหม่ให้ครบทุกหน้าก่อนบันทึก';
+            } else if (normalized.document_completeness === 'missing_next_page') {
+                normalized.confirmation_message = 'บิลนี้ดูเหมือนยังไม่ครบหน้าสุดท้าย กรุณาส่งบิลใหม่ให้ครบทุกหน้าก่อนบันทึก';
+            } else {
+                normalized.confirmation_message = 'บิลนี้อาจถูกส่งมาไม่ครบทุกหน้า กรุณาตรวจสอบก่อนบันทึก';
+            }
+        } else if (targetedUncertainFields.includes('date') || targetedUncertainFields.includes('calendar_year') || targetedUncertainFields.includes('year') || targetedUncertainFields.includes('raw_date_text')) {
             normalized.confirmation_message = 'กรุณาตรวจสอบวันที่และปีของบิลนี้ก่อนยืนยัน';
         } else if (targetedUncertainFields.includes('price') || targetedUncertainFields.includes('total') || targetedUncertainFields.includes('totalprice') || targetedUncertainFields.includes('amount')) {
             normalized.confirmation_message = 'กรุณาตรวจสอบยอดเงินก่อนยืนยัน';
@@ -246,7 +304,8 @@ async function getSampleReferences() {
     const references = [];
     for (const entry of latestByTag.values()) {
         try {
-            const buffer = await fs.promises.readFile(entry.fullPath);
+            const originalBuffer = await fs.promises.readFile(entry.fullPath);
+            const buffer = await compressForClassify(originalBuffer);
             const extension = path.extname(entry.fileName).toLowerCase();
             const mimeType = extension === '.png' ? 'image/png' : 'image/jpeg';
             references.push({
@@ -281,14 +340,14 @@ async function resolveTagFromSamples(buffer, sampleReferences, initialPayload = 
         sampleReferences.forEach((sample, index) => {
             userContent.push(
                 { type: 'text', text: `[${sample.tag}]` },
-                { type: 'image_url', image_url: { url: `data:${sample.mimeType};base64,${sample.base64}` } }
+                { type: 'image_url', image_url: { url: `data:${sample.mimeType};base64,${sample.base64}`, detail: 'low' } }
             );
         });
 
         userContent.push(
             { type: 'text', text: `OCR hint: ${JSON.stringify({ tag: initialPayload?.tag || null, shop: initialPayload?.shop || null })}` },
             { type: 'text', text: 'Target:' },
-            { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${base64Image}` } }
+            { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${base64Image}`, detail: 'low' } }
         );
 
         const payload = {
@@ -368,78 +427,23 @@ async function extractBillInfo(bufferOrBuffers, userCaption = '') {
         // Compress all images in parallel before sending to API
         const buffers = await Promise.all(rawBuffers.map(compressForOcr));
         const url = 'https://openrouter.ai/api/v1/chat/completions';
-        
-        const systemPrompt = `You are a Thai receipt OCR assistant. Extract structured data from receipt images and return a single JSON object.
-
-Known receipt categories (tags): ${tagHint || 'none'}
-${isMultiPage ? 'MULTI-PAGE DOCUMENT: These are consecutive pages of one document. Do NOT set is_receipt_like=false because one page has no total — wait for the last page. Return ONE JSON for the entire document.' : ''}
-
-## Date
-- Return date in DD/MM/YYYY HH:mm format (Gregorian AD / ค.ศ.). If time is not visible, use 00:00.
-- Always populate "raw_date_text" with exactly what you see written on the bill, before any conversion.
-- Thai Buddhist Era (พ.ศ.) years: subtract 543 to convert to AD. Examples: 2568 → AD 2025, 2569 → AD 2026, 2567 → AD 2024.
-- Two-digit year disambiguation — Thai bills use two shorthand systems:
-  - **BE shorthand** (พ.ศ.): last 2 digits of the Buddhist Era year. Range 43–99 for years CE 2000–2099. Example: "69" = พ.ศ. 2569 → AD 2026. "68" = พ.ศ. 2568 → AD 2025.
-  - **CE shorthand** (ค.ศ.): last 2 digits of the Christian Era year. Range 00–42 for years CE 2000–2042. Example: "26" = CE 2026. "25" = CE 2025.
-  - **Rule**: if 2-digit year ≥ 43 → treat as BE (subtract from 2500+n, then -543). If < 43 → treat as CE 20xx.
-- Handwritten date formats you may encounter:
-  - "5/5/68" → day=5, month=5, year=BE 68→2568→AD 2025 → 05/05/2025
-  - "5/5/26" → day=5, month=5, year=CE 26→AD 2026 → 05/05/2026
-  - "10 ม.ค. 68" → day=10, month=January, BE 68→AD 2025 → 10/01/2025
-  - "วันที่ 3 เมษา 2567" → day=3, month=April, BE 2567→AD 2024 → 03/04/2024
-  - "15/08/2569" → day=15, month=8, BE 2569→AD 2026 → 15/08/2026
-  - "3-4-69" → day=3, month=4, BE 69→2569→AD 2026 → 03/04/2026
-  - "12/5/26" → day=12, month=5, CE 26→AD 2026 → 12/05/2026
-- If only month+year are visible (no day): use day=1.
-- If the date is completely illegible or missing, set date=null, needs_review=true, and add "date" to uncertain_fields.
-
-## Price
-- Use ONLY the printed grand total line: "Total", "Grand Total", "รวมทั้งสิ้น", "ยอดรวม", "ยอดสุทธิ".
-- NEVER calculate by summing individual line items yourself.
-- For multi-page documents, the grand total is on the LAST page — use that value.
-- If price is unclear, set needs_review=true and include "price" in uncertain_fields.
-
-## Items
-- List the top 3–5 purchased product or service names, joined by ", ".
-- Copy the EXACT text as printed — Thai stays Thai, English stays English. Do NOT translate or paraphrase.
-- Example: if bill shows "น้ำมันพืช, ปลากระป๋อง, ข้าวสาร" → output exactly that.
-
-## Tag
-- Match to a Known Category if possible. Use the exact tag name.
-- If no known tag fits, suggest a descriptive Thai category name.
-
-## Output JSON schema:
-{
-  "shop": "string",
-  "items": "string",
-  "tag": "string",
-  "price": number,
-  "date": "DD/MM/YYYY HH:mm",
-  "raw_date_text": "string",
-  "calendar_type": "AD|BE|TWO_DIGIT_AD|TWO_DIGIT_BE|unknown",
-  "confidence_score": number (0–1),
-  "is_receipt_like": boolean,
-  "rejection_reason": "string",
-  "needs_review": boolean,
-  "uncertain_fields": ["date"|"price"|...],
-  "confirmation_message": "string",
-  "bill_type": "handwritten_bill|printed_bill|payment_slip|quotation|invoice|other",
-  "reasoning": "short string",
-  "suggestions": {}
-}`;
+        const reasoningBudget = getOcrReasoningBudget(rawBuffers, userCaption);
+        const knownCategoryText = knownTags.length > 0 ? `Known tags: ${knownTags.join(', ')}` : 'Known tags: none';
 
         const userContent = [];
-        
+
         if (buffers.length > 1) {
-            userContent.push({ type: 'text', text: `Analyze this multi-page financial document (${buffers.length} consecutive pages). Return a SINGLE JSON object. The FINAL total amount is printed on the LAST page as "Total" or "Grand Total" — use that number for "price". Do NOT sum individual line items yourself.` });
+            userContent.push({ type: 'text', text: `Multi-page document with ${buffers.length} consecutive pages. Return ONE JSON for the whole document. Use only the final grand total from the LAST page.` });
         } else {
-            userContent.push({ type: 'text', text: 'Analyze this receipt and return the JSON.' });
+            userContent.push({ type: 'text', text: 'Extract receipt data and return the JSON.' });
         }
+
+        userContent.push({ type: 'text', text: knownCategoryText });
 
         if (userCaption) {
             userContent.push({
                 type: 'text',
-                text: `CRITICAL HINT FROM USER: The user provided the following caption along with the image: "${userCaption}". If this implies a specific category (tag), shop name, or price, you MUST prioritize it and use it to fill in the missing data.`
+                text: `User caption hint: ${userCaption}`
             });
         }
 
@@ -456,7 +460,7 @@ ${isMultiPage ? 'MULTI-PAGE DOCUMENT: These are consecutive pages of one documen
             messages: [
                 {
                     role: 'system',
-                    content: systemPrompt
+                    content: OCR_SYSTEM_PROMPT
                 },
                 {
                     role: 'user',
@@ -464,8 +468,8 @@ ${isMultiPage ? 'MULTI-PAGE DOCUMENT: These are consecutive pages of one documen
                 },
             ],
             response_format: { type: "json_object" },
-            max_tokens: 800 + REASONING_BUDGET_OCR,
-            thinking: { type: 'enabled', budget_tokens: REASONING_BUDGET_OCR }
+            max_tokens: OCR_OUTPUT_MAX_TOKENS + reasoningBudget,
+            thinking: { type: 'enabled', budget_tokens: reasoningBudget }
         };
 
         const response = await axios.post(url, payload, {
@@ -547,38 +551,11 @@ async function classifyMediaGroup(buffers) {
 
     try {
         const url = 'https://openrouter.ai/api/v1/chat/completions';
-        
-        const systemPrompt = `You are a receipt page grouper. Given ${buffers.length} images (indexed 0..${buffers.length - 1}), output which images belong to the SAME receipt/document.
-
-MERGE-FIRST RULE: When in doubt, MERGE consecutive pages into one group. Only split when you are 100% certain the pages are completely different transactions.
-
---- HOW TO DECIDE ---
-
-ALWAYS STANDALONE (never merge with others):
-  • Bank transfer slips / PromptPay slips (SCB, KBank, KTB, BBL, Krungthai, etc.)
-  • A page that has a completely different store name/logo than its neighbor
-
-ALWAYS MERGE consecutive pages if ANY of these are true:
-  • The page ends with "ยอดหน้านี้" / "ยอดรวมหน้า" / "Subtotal" / "Page Total" — this is a PAGE subtotal, NOT the final total. The bill continues on the next page.
-  • The page has NO total line at all (just item lists) AND the next page has the same store header
-  • The page header says "หน้าที่ 1/2", "Page 1 of 2", "ต่อหน้าถัดไป", or similar continuation text
-
-SPLIT only if:
-  • A page has "รวมทั้งสิ้น" / "Grand Total" / "ยอดสุทธิ" / "รวมเงิน" at the bottom (this is the FINAL total — this group ends here)
-  • AND the next page is clearly a different document/store/transaction
-
---- EXAMPLES ---
-2 separate SCB slips → {"groups":[[0],[1]],"reasoning":"Two independent bank slips"}
-Makro p1 (ยอดหน้านี้) + Makro p2 (รวมทั้งสิ้น) → {"groups":[[0,1]],"reasoning":"p1 page subtotal only, p2 has grand total"}
-Makro p1 + Makro p2 + SCB slip → {"groups":[[0,1],[2]],"reasoning":"Makro pages merge; SCB is standalone"}
-3-page invoice (p1+p2 no total, p3 grand total) → {"groups":[[0,1,2]],"reasoning":"One invoice, grand total only on p3"}
-2 complete separate Makro receipts each with their own grand total → {"groups":[[0],[1]],"reasoning":"Each has its own grand total"}
-
-Return JSON only: {"groups":[[...],[...]],"reasoning":"..."}`;
+        const reasoningBudget = getClassifyReasoningBudget(buffers);
 
         // Compress images for classification — smaller size, only needs layout visibility
         const compressedBuffers = await Promise.all(buffers.map(compressForClassify));
-        const userContent = [{ type: 'text', text: `Group these ${buffers.length} receipt images. IMPORTANT: DEFAULT TO MERGING consecutive pages unless you are certain they are separate transactions. A page ending with a page subtotal (ยอดหน้านี้) is NEVER complete — always merge it with the next page.` }];
+        const userContent = [{ type: 'text', text: `Group these ${buffers.length} uploaded images into receipt/document sets. Default to merging consecutive pages unless clearly separate.` }];
         
         for (let i = 0; i < compressedBuffers.length; i++) {
             const base64Image = compressedBuffers[i].toString('base64');
@@ -588,19 +565,19 @@ Return JSON only: {"groups":[[...],[...]],"reasoning":"..."}`;
             });
             userContent.push({
                 type: 'image_url',
-                image_url: { url: `data:image/jpeg;base64,${base64Image}` },
+                image_url: { url: `data:image/jpeg;base64,${base64Image}`, detail: 'low' },
             });
         }
 
         const payload = {
             model: config.ocrModel,
             messages: [
-                { role: 'system', content: systemPrompt },
+                { role: 'system', content: CLASSIFY_SYSTEM_PROMPT },
                 { role: 'user', content: userContent }
             ],
             response_format: { type: 'json_object' },
-            max_tokens: 400 + REASONING_BUDGET_CLASSIFY,
-            thinking: { type: 'enabled', budget_tokens: REASONING_BUDGET_CLASSIFY }
+            max_tokens: CLASSIFY_OUTPUT_MAX_TOKENS + reasoningBudget,
+            thinking: { type: 'enabled', budget_tokens: reasoningBudget }
         };
 
         const response = await axios.post(url, payload, {

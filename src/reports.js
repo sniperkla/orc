@@ -1,5 +1,6 @@
 const Bill = require('./models/Bill');
 const fs = require('fs');
+const path = require('path');
 const { getKnownTags } = require('./utils/tag-cache');
 const BANGKOK_TZ = 'Asia/Bangkok';
 const BANGKOK_OFFSET_MS = 7 * 60 * 60 * 1000;
@@ -145,13 +146,26 @@ async function getCategoryBreakdown(botName, startDate, endDate, filterType = 't
  */
 function getBillPhotoSources(bill) {
     const remoteSources = Array.isArray(bill?.imageUrls)
-        ? bill.imageUrls.filter(Boolean)
+        ? [...new Set(bill.imageUrls.map((source) => String(source || '').trim()).filter(Boolean))]
         : [];
-
     if (remoteSources.length > 0) return remoteSources;
-    if (bill?.imageUrl) return [bill.imageUrl];
-    if (bill?.imagePath && fs.existsSync(bill.imagePath)) return [{ source: bill.imagePath }];
-    return [];
+
+    const cloudinaryUrl = String(bill?.cloudinaryUrl || '').trim();
+    if (cloudinaryUrl) return [cloudinaryUrl];
+
+    const imageUrl = String(bill?.imageUrl || '').trim();
+    if (imageUrl) return [imageUrl];
+
+    const derivedLocalPath = bill?.imagePath
+        || (bill?.botName && bill?.fileName ? path.join(process.cwd(), 'data/images', bill.botName, bill.fileName) : null);
+    if (derivedLocalPath && fs.existsSync(derivedLocalPath)) {
+        return [{ source: derivedLocalPath }];
+    }
+
+    const derivedRemoteUrl = bill?.botName && bill?.fileName
+        ? `http://upload.eaqdragon.com:82/images/${bill.botName}/${bill.fileName}`
+        : null;
+    return derivedRemoteUrl ? [derivedRemoteUrl] : [];
 }
 
 async function sendBillProofs(telegram, chatId, bills, prependPhoto = null) {
